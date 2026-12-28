@@ -40,11 +40,11 @@ helm install vaultwarden-operator "oci://$chart" \
 ```
 
 Both values are yours to fill in. Only applications in the listed namespaces get secrets, and the operator has no
-rights in any other; see [Which namespaces may ask](https://github.com/ezintz/vaultwarden-operator#which-namespaces-may-ask).
+rights in any other; see [Which namespaces may ask](https://github.com/ezintz/vaultwarden-operator/blob/main/docs/administration.md#which-namespaces-may-ask).
 
 ## Upgrading
 
-From the original operator (1.x), follow [Upgrading to 2.0.0](https://github.com/ezintz/vaultwarden-operator#upgrading-to-200)
+From the original operator (1.x), follow [Upgrading to 2.0.0](https://github.com/ezintz/vaultwarden-operator/blob/main/docs/migration.md#upgrading-to-200)
 instead: this command alone fails there.
 
 ```sh
@@ -58,11 +58,11 @@ prevent accidental deletion of user resources on `helm uninstall`.
 
 Some versions have breaking changes. Read the notes for each one you upgrade past:
 
-- [Upgrading to 2.0.0](https://github.com/ezintz/vaultwarden-operator#upgrading-to-200), the first version of this fork:
+- [Upgrading to 2.0.0](https://github.com/ezintz/vaultwarden-operator/blob/main/docs/migration.md#upgrading-to-200), the first version of this fork:
   a list of namespaces, one collection for each, `https://` required, and more
-- [Upgrading to 1.0.0](https://github.com/ezintz/vaultwarden-operator#upgrading-to-100):
+- [Upgrading to 1.0.0](https://github.com/ezintz/vaultwarden-operator/blob/main/docs/migration.md#upgrading-to-100):
   the `vaultwardenSecret` alias is rejected, `v1alpha1` is deprecated, and Kubernetes 1.25 is required
-- [Upgrading to 0.5.0](https://github.com/ezintz/vaultwarden-operator#upgrading-to-050)
+- [Upgrading to 0.5.0](https://github.com/ezintz/vaultwarden-operator/blob/main/docs/migration.md#upgrading-to-050)
 
 ## Metrics
 
@@ -78,7 +78,7 @@ podAnnotations:
   prometheus.io/port: "8081"
 ```
 
-See [Monitoring](https://github.com/ezintz/vaultwarden-operator#monitoring) for the metrics
+See [Monitoring](https://github.com/ezintz/vaultwarden-operator/blob/main/docs/administration.md#monitoring) for the metrics
 and alerts.
 
 ## Uninstalling

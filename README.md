@@ -59,7 +59,7 @@ Image and chart have a signed attestation that says from which commit and by whi
 The [GitHub CLI](https://cli.github.com), logged in with any account, checks it:
 
 ```sh
-VERSION=2.0.0
+VERSION=2.0.0-rc.1
 gh release download "v$VERSION" --repo ezintz/vaultwarden-operator --pattern digests.txt
 image=$(sed -n 1p digests.txt) chart=$(sed -n 2p digests.txt)
 check() {
@@ -141,6 +141,23 @@ Adding and removing namespaces, and what `scope.mode: ClusterWide` gives away, i
 - [Upgrade or migrate](docs/migration.md): from the original operator, or from External Secrets
 - [Work on the operator](docs/development.md): build, test, architecture, releases
 - [Values of the chart](charts/vaultwarden-operator/README.md)
+
+### Monitoring
+
+Metrics and alerts are in [Monitoring](docs/administration.md#monitoring).
+
+### Upgrading to 2.0.0
+
+Coming from the original operator, read [this first](docs/migration.md#upgrading-to-200): the upgrade needs a list of
+namespaces, and one collection for each.
+
+### Upgrading to 1.0.0
+
+See [the changes in 1.0.0](docs/migration.md#upgrading-to-100).
+
+### Upgrading to 0.5.0
+
+See [the changes in 0.5.0](docs/migration.md#upgrading-to-050).
 
 ## License
 
