@@ -32,8 +32,16 @@ serviceAccount:
   annotations: {}
 
 rbac:
-  # -- Create ClusterRole and ClusterRoleBinding for the operator.
+  # -- Create the operator's rights: those of `scope`, and the Lease for its leader election.
   create: true
+
+scope:
+  # -- `Namespaced`: the operator works only in `scope.namespaces`, and has no rights in others.
+  # `ClusterWide`: it works in all, and may read and change every Secret in the cluster.
+  mode: Namespaced
+  # -- Namespaces whose VaultwardenSecrets are synced. Each has to exist. Removing one leaves
+  # its Secrets as they are; they are no longer updated.
+  namespaces: []
 
 # -- Reference to the pre-existing Secret that holds Vaultwarden credentials.
 # The Secret must contain VAULTWARDEN_URL, VAULTWARDEN_EMAIL, and VAULTWARDEN_PASSWORD.
@@ -121,7 +129,7 @@ readinessProbe:
 networkPolicy:
   # -- Enable the NetworkPolicy that restricts operator pod traffic.
   enabled: true
-  # -- Who may read the metrics, which name every VaultwardenSecret in the cluster: a list of
+  # -- Who may read the metrics, which name every VaultwardenSecret that is synced: a list of
   # NetworkPolicy peers. Empty means nobody. The probes of Kubernetes don't need it.
   monitoring: []
   # -- Ports open to them. Empty means healthPort.

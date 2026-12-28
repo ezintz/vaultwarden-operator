@@ -21,17 +21,20 @@ const NAME_FIELD: &str = "secretName";
 const ATTEMPTS: u32 = 5;
 const RETRY_DELAY: Duration = Duration::from_secs(3);
 
-/// Rewrite every `VaultwardenSecret` that still uses the `vaultwardenSecret` alias, or
+/// Rewrite every `VaultwardenSecret` in `namespace`, or with `None` in the cluster, that still uses the `vaultwardenSecret` alias, or
 /// that has a data entry without `secretName`. Returns how many were changed.
 ///
 /// Fails if any are still left after several attempts. The operator must not start then:
 /// a single resource without `secretName` makes listing them all as `v1` fail, so nothing
 /// would sync, without any visible sign of it.
-pub async fn migrate_legacy_alias(client: Client) -> anyhow::Result<usize> {
+pub async fn migrate_legacy_alias(
+    client: Client,
+    namespace: Option<&str>,
+) -> anyhow::Result<usize> {
     let mut migrated = 0;
     let mut attempt = 1;
     loop {
-        let error = match migrate_once(&client, &mut migrated).await {
+        let error = match migrate_once(&client, namespace, &mut migrated).await {
             Ok(failed) if failed.is_empty() => return Ok(migrated),
             Ok(failed) => anyhow::anyhow!("could not migrate {}", failed.join(", ")),
             Err(e) => e,
@@ -46,13 +49,20 @@ pub async fn migrate_legacy_alias(client: Client) -> anyhow::Result<usize> {
 }
 
 /// One pass over all resources. Adds to `migrated` and returns those that failed.
-async fn migrate_once(client: &Client, migrated: &mut usize) -> anyhow::Result<Vec<String>> {
+async fn migrate_once(
+    client: &Client,
+    namespace: Option<&str>,
+    migrated: &mut usize,
+) -> anyhow::Result<Vec<String>> {
     let gvk = GroupVersionKind::gvk("secrets.vaultwarden.io", "v1alpha1", "VaultwardenSecret");
     let resource = ApiResource::from_gvk_with_plural(&gvk, "vaultwardensecrets");
-    let all: Api<DynamicObject> = Api::all_with(client.clone(), &resource);
+    let listed: Api<DynamicObject> = match namespace {
+        Some(namespace) => Api::namespaced_with(client.clone(), namespace, &resource),
+        None => Api::all_with(client.clone(), &resource),
+    };
 
     let mut failed = Vec::new();
-    for obj in all.list(&ListParams::default()).await?.items {
+    for obj in listed.list(&ListParams::default()).await?.items {
         let value = serde_json::to_value(&obj)?;
         let Some(patch) = migration_patch(&value) else {
             continue;
@@ -208,14 +218,17 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn failed_patch_is_retried() {
         let (client, patches) = api_server(2);
-        assert_eq!(migrate_legacy_alias(client).await.unwrap(), 1);
+        assert_eq!(migrate_legacy_alias(client, None).await.unwrap(), 1);
         assert_eq!(patches.load(Ordering::SeqCst), 3);
     }
 
     #[tokio::test(start_paused = true)]
     async fn leftover_resource_is_an_error() {
         let (client, patches) = api_server(u32::MAX);
-        let err = migrate_legacy_alias(client).await.unwrap_err().to_string();
+        let err = migrate_legacy_alias(client, None)
+            .await
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("ns/old"), "{err}");
         assert_eq!(patches.load(Ordering::SeqCst), ATTEMPTS);
     }

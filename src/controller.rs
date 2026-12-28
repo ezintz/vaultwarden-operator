@@ -2,7 +2,8 @@
 //!
 //! Ports vaultwardensecret_controller.go faithfully:
 //! - One owned `corev1.Secret` per CR (same name/namespace)
-//! - Finalizer for clean deletion
+//! - No finalizer: Kubernetes deletes the Secret of a deleted CR by its owner reference,
+//!   also where the operator no longer works
 //! - All-or-nothing vault fetch → no partial Secret writes
 //! - Only Secrets owned by the CR are written, and their data is replaced as a whole
 //! - `spec.target` labels and annotations are tracked, so only those are ever removed
@@ -25,14 +26,13 @@ use kube::{
     runtime::{
         controller::Action,
         events::{Event, EventType, Recorder},
-        finalizer::{finalizer, Event as FinalizerEvent},
     },
     Client, Resource, ResourceExt,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use thiserror::Error;
-use tokio::time::Instant;
+use tokio::{sync::Semaphore, time::Instant};
 use tracing::{debug, error, info, warn};
 
 use crate::{
@@ -45,7 +45,8 @@ use crate::{
     vault::{SecretRequest, SecretSource, VaultClient, VaultError},
 };
 
-const FINALIZER_NAME: &str = "secrets.vaultwarden.io/finalizer";
+/// Set by versions before 2.0. While it is there, only an operator can let the CR go.
+const OLD_FINALIZER: &str = "secrets.vaultwarden.io/finalizer";
 const MANAGED_BY_KEY: &str = "app.kubernetes.io/managed-by";
 const MANAGED_BY_LABEL: &str = "vaultwarden-operator";
 /// Requeue delay for conditions expected to clear by themselves within seconds.
@@ -80,8 +81,6 @@ pub enum ReconcileError {
     Kube(#[from] kube::Error),
     #[error("vault error: {0}")]
     Vault(#[from] VaultError),
-    #[error("finalizer error: {0}")]
-    Finalizer(#[source] Box<dyn std::error::Error + Send + Sync>),
 }
 
 /// Context shared with every reconcile call.
@@ -90,6 +89,23 @@ pub struct Context {
     pub vault: VaultClient,
     pub metrics: Arc<Metrics>,
     pub retries: RetryBackoff,
+    /// Limits the syncs of all controllers together.
+    pub syncs: Semaphore,
+}
+
+impl Context {
+    /// Drop what is kept about a deleted CR.
+    pub fn forget(&self, namespace: Option<&str>, name: Option<&str>) {
+        let (namespace, name) = (namespace.unwrap_or_default(), name.unwrap_or_default());
+        self.metrics.remove(namespace, name);
+        self.retries.reset(namespace, name);
+    }
+
+    /// Drop what is kept about CRs in `namespace`, or with `None` anywhere, that are gone.
+    pub fn retain(&self, namespace: Option<&str>, exists: impl Fn(&str, &str) -> bool) {
+        self.metrics.retain(namespace, &exists);
+        self.retries.retain(namespace, &exists);
+    }
 }
 
 /// Counts consecutive reconcile errors per (namespace, name), to retry quickly after a
@@ -109,6 +125,13 @@ impl RetryBackoff {
         delay.min(MAX_RETRY_DELAY)
     }
 
+    fn retain(&self, namespace: Option<&str>, exists: impl Fn(&str, &str) -> bool) {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(ns, name), _| namespace.is_some_and(|n| n != ns) || exists(ns, name));
+    }
+
     fn reset(&self, namespace: &str, name: &str) {
         self.0
             .lock()
@@ -122,24 +145,37 @@ pub async fn reconcile(
     vws: Arc<VaultwardenSecret>,
     ctx: Arc<Context>,
 ) -> Result<Action, ReconcileError> {
+    let _place = ctx.syncs.acquire().await.expect("is never closed");
     let ns = vws.namespace().unwrap_or_else(|| "default".to_string());
-    let api: Api<VaultwardenSecret> = Api::namespaced(ctx.client.clone(), &ns);
-
-    let action = finalizer(&api, FINALIZER_NAME, vws.clone(), |event| async {
-        match event {
-            FinalizerEvent::Apply(vws) => reconcile_apply(vws, ctx.clone()).await,
-            FinalizerEvent::Cleanup(vws) => {
-                ctx.metrics.remove(&ns, &vws.name_any());
-                // Owner reference on the managed Secret causes cascade deletion
-                // automatically; nothing to do here.
-                Ok(Action::await_change())
-            }
-        }
-    })
-    .await
-    .map_err(|e| ReconcileError::Finalizer(Box::new(e)))?;
-    ctx.retries.reset(&ns, &vws.name_any());
+    let name = vws.name_any();
+    if let Some(patch) = drop_old_finalizer_patch(&vws) {
+        let api: Api<VaultwardenSecret> = Api::namespaced(ctx.client.clone(), &ns);
+        api.patch(&name, &PatchParams::default(), &Patch::Merge(patch))
+            .await?;
+    }
+    // Something else still holds it, such as `kubectl delete --cascade=foreground`.
+    if vws.metadata.deletion_timestamp.is_some() {
+        ctx.forget(Some(&ns), Some(&name));
+        return Ok(Action::await_change());
+    }
+    let action = reconcile_apply(vws, ctx.clone()).await?;
+    ctx.retries.reset(&ns, &name);
     Ok(action)
+}
+
+/// Removes our old finalizer and keeps those of others. With the resourceVersion, because the
+/// list is replaced as a whole.
+fn drop_old_finalizer_patch(vws: &VaultwardenSecret) -> Option<serde_json::Value> {
+    let (old, others): (Vec<_>, Vec<_>) = vws
+        .finalizers()
+        .iter()
+        .partition(|finalizer| *finalizer == OLD_FINALIZER);
+    (!old.is_empty()).then(|| {
+        json!({ "metadata": {
+            "finalizers": others,
+            "resourceVersion": vws.metadata.resource_version,
+        }})
+    })
 }
 
 /// Called when the CR exists and is not being deleted.
@@ -540,6 +576,14 @@ fn plan_secret(
     Ok(SecretPlan::Replace(desired))
 }
 
+/// Watch-stream predicate for a CR deleted and created again. The filter knows CRs by name,
+/// so it would take the new one, with the same generation, for the old.
+pub fn uid_predicate(obj: &VaultwardenSecret) -> Option<u64> {
+    let mut hasher = DefaultHasher::new();
+    obj.metadata.uid.hash(&mut hasher);
+    Some(hasher.finish())
+}
+
 /// Watch-stream predicate: hashes only the force-sync annotation's value, so adding
 /// (or removing) it triggers a reconcile while unrelated annotation churn
 /// (`last-applied-configuration`, GitOps tracking IDs, …) still doesn't.
@@ -883,6 +927,21 @@ mod tests {
     use crate::crd::SecretField;
 
     #[test]
+    fn only_our_old_finalizer_is_dropped() {
+        let mut vws =
+            VaultwardenSecret::new("a", serde_json::from_value(json!({ "data": [] })).unwrap());
+        assert_eq!(drop_old_finalizer_patch(&vws), None);
+        vws.metadata.finalizers = Some(vec!["other/one".to_string()]);
+        assert_eq!(drop_old_finalizer_patch(&vws), None);
+        vws.metadata.resource_version = Some("7".to_string());
+        vws.metadata.finalizers = Some(vec!["other/one".into(), OLD_FINALIZER.into()]);
+        assert_eq!(
+            drop_old_finalizer_patch(&vws).unwrap(),
+            json!({ "metadata": { "finalizers": ["other/one"], "resourceVersion": "7" }})
+        );
+    }
+
+    #[test]
     fn test_retry_backoff() {
         let retries = RetryBackoff::default();
         let delays = || retries.next_delay("ns", "a").as_secs();
@@ -966,6 +1025,24 @@ mod tests {
                 .collect(),
         );
         vws
+    }
+
+    #[tokio::test]
+    async fn a_recreated_resource_is_not_taken_for_the_old_one() {
+        use futures::StreamExt;
+        use kube::runtime::{predicates, Predicate, WatchStreamExt};
+        let events = ["old", "old", "new"].map(|uid| {
+            let mut vws = vws_with_annotations(&[]);
+            vws.metadata.generation = Some(1);
+            vws.metadata.uid = Some(uid.to_string());
+            Ok(vws)
+        });
+        let passed: Vec<_> = futures::stream::iter(events)
+            .predicate_filter(predicates::generation.combine(uid_predicate))
+            .map(|vws| vws.unwrap().metadata.uid.unwrap())
+            .collect()
+            .await;
+        assert_eq!(passed, ["old", "new"]);
     }
 
     #[test]

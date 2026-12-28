@@ -27,7 +27,7 @@
 #      restarts the operator with VAULTWARDEN_CLIENT_ID/CLIENT_SECRET wired
 #      in (the chart picks them up from the credentials Secret), confirming it still
 #      authenticates and reconciles
-#   8. the RBAC-gap failure mode: if the `leases` ClusterRole rule is missing,
+#   8. the RBAC-gap failure mode: if the rights on `leases` are missing,
 #      every pod passes health probes but never reconciles (silent stall) --
 #      this documents the symptom to watch for if RBAC lags the image during
 #      a real rollout.
@@ -44,6 +44,8 @@
 #  13. the NetworkPolicy: everything above runs with it enabled, and a port it doesn't list is blocked
 #  14. V2 encryption: a second account, created on the new Vaultwarden, is used for
 #      password and API-key login and for syncing
+#  15. listed namespaces: Kubernetes refuses the operator all others, adding one starts its
+#      syncs, and removing one keeps its Secrets and lets its resources be deleted
 #
 # Nothing here touches any real/production cluster or Vaultwarden instance;
 # everything is created in and torn down with a dedicated kind cluster.
@@ -370,6 +372,7 @@ step_deploy_operator() {
     --set image.repository="${IMAGE_TAG%%:*}" \
     --set image.tag="${IMAGE_TAG##*:}" \
     --set image.pullPolicy=IfNotPresent \
+    --set scope.mode=ClusterWide \
     --set replicaCount=2 \
     --wait --timeout=120s
 
@@ -1409,6 +1412,123 @@ EOF
 }
 
 # ---------------------------------------------------------------------------
+# Step: the operator works in listed namespaces only
+# ---------------------------------------------------------------------------
+# list_namespaces <names separated by commas>
+list_namespaces() {
+  helm upgrade vwo "$ROOT_DIR/charts/vaultwarden-operator" --namespace vwo --reuse-values \
+    --set scope.mode=Namespaced --set "scope.namespaces={$1}" >/dev/null
+  kubectl -n vwo rollout status deployment/vwo-vaultwarden-operator --timeout=120s >/dev/null
+}
+
+# Kubernetes itself must refuse it; any other error is no proof.
+refused() {
+  local out
+  out="$(as_operator "$@" 2>&1)" && die "the operator may: $*"
+  grep -qi forbidden <<<"$out" || die "expected a refusal of '$*', got: $out"
+}
+
+last_sync() { kubectl -n "$1" get vaultwardensecret listed -o jsonpath='{.status.lastSyncTime}'; }
+
+as_operator() { kubectl "$@" --as=system:serviceaccount:vwo:vwo-vaultwarden-operator; }
+
+step_verify_listed_namespaces() {
+  log "Verifying that the operator works in listed namespaces only"
+  local ns uid synced
+  kubectl create namespace other-app --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+  kubectl -n other-app delete vaultwardensecrets --all --timeout=30s >/dev/null
+  bw_item app-test <<<'{"type":1,"name":"listed-secret","login":{"username":"l","password":"listed-app-test","uris":[]},"fields":[]}'
+  bw_item other-app <<<'{"type":1,"name":"listed-secret","login":{"username":"l","password":"listed-other-app","uris":[]},"fields":[]}'
+  list_namespaces app-test
+
+  # The first has the finalizer of an earlier version, which only an operator could remove.
+  for ns in app-test other-app; do
+    kubectl apply -f - >/dev/null <<EOF
+apiVersion: secrets.vaultwarden.io/v1
+kind: VaultwardenSecret
+metadata: {name: listed, namespace: $ns, finalizers: [secrets.vaultwarden.io/finalizer]}
+spec: {syncInterval: 10s, data: [{key: password, secretName: listed-secret}]}
+EOF
+  done
+  for _ in $(seq 1 60); do
+    [ "$(kubectl -n app-test get secret listed -o jsonpath='{.data.password}' 2>/dev/null | base64 -d)" = listed-app-test ] && break
+    sleep 1
+  done
+  [ "$(kubectl -n app-test get secret listed -o jsonpath='{.data.password}' | base64 -d)" = listed-app-test ] \
+    || die "the listed namespace did not sync"
+
+  as_operator -n app-test get secret listed >/dev/null || die "the operator may not read Secrets in a listed namespace"
+  for ns in "-n other-app" "-n vwo" "-n kube-system" "-A"; do
+    # shellcheck disable=SC2086
+    refused get secrets $ns
+  done
+  refused -n other-app create secret generic planted
+  refused -n other-app get vaultwardensecrets
+  sleep 15
+  [ -z "$(kubectl -n other-app get vaultwardensecret listed -o jsonpath='{.status}')" ] || die "a namespace that is not listed was synced"
+  kubectl -n other-app get secret listed >/dev/null 2>&1 && die "a namespace that is not listed got a Secret"
+
+  log "Adding a namespace; one without rights must not stop the others"
+  kubectl create namespace no-rights --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+  list_namespaces app-test,no-rights,other-app
+  wait_ready_in other-app listed
+  [ -z "$(kubectl -n other-app get vaultwardensecret listed -o jsonpath='{.metadata.finalizers}')" ] || die "the old finalizer is still there"
+  kubectl -n no-rights delete rolebinding vwo-vaultwarden-operator >/dev/null
+  kubectl -n vwo rollout restart deployment/vwo-vaultwarden-operator >/dev/null
+  kubectl -n vwo rollout status deployment/vwo-vaultwarden-operator --timeout=120s >/dev/null
+  for ns in app-test other-app; do
+    kubectl -n "$ns" delete secret listed >/dev/null
+    for _ in $(seq 1 60); do kubectl -n "$ns" get secret listed >/dev/null 2>&1 && break; sleep 1; done
+    kubectl -n "$ns" get secret listed >/dev/null || die "$ns stopped because of a namespace without rights"
+  done
+  grep -q "cannot work in this namespace yet" <<<"$(kubectl -n vwo logs -l app.kubernetes.io/instance=vwo --tail=-1)" \
+    || die "the log does not name the namespace without rights"
+  kubectl -n no-rights create -f - >/dev/null <<'EOF'
+apiVersion: secrets.vaultwarden.io/v1
+kind: VaultwardenSecret
+metadata: {name: listed}
+spec: {data: [{key: password, secretName: listed-secret}]}
+EOF
+  kubectl -n no-rights create rolebinding vwo-vaultwarden-operator \
+    --clusterrole=vwo-vaultwarden-operator --serviceaccount=vwo:vwo-vaultwarden-operator >/dev/null
+  # It has no collection, so an error in its status shows that the operator works there.
+  for _ in $(seq 1 60); do [ -z "$(kubectl -n no-rights get vaultwardensecret listed -o jsonpath='{.status}')" ] || break; sleep 1; done
+  [ -n "$(kubectl -n no-rights get vaultwardensecret listed -o jsonpath='{.status}')" ] \
+    || die "a namespace is not picked up when its rights come back"
+
+  log "Removing a namespace"
+  uid="$(kubectl -n other-app get secret listed -o jsonpath='{.metadata.uid}')"
+  list_namespaces app-test
+  synced="$(last_sync other-app)"
+  sleep 15
+  [ "$(last_sync other-app)" = "$synced" ] || die "a removed namespace is still synced"
+  [ "$(kubectl -n other-app get secret listed -o jsonpath='{.metadata.uid}')" = "$uid" ] || die "the Secret of a removed namespace changed"
+  refused -n other-app get secrets
+  kubectl -n other-app delete vaultwardensecret listed --timeout=20s >/dev/null || die "a resource in a removed namespace cannot be deleted"
+  for _ in $(seq 1 60); do kubectl -n other-app get secret listed >/dev/null 2>&1 || break; sleep 1; done
+  kubectl -n other-app get secret listed >/dev/null 2>&1 && die "the Secret outlived its resource"
+
+  log "An empty list syncs nothing and keeps running"
+  helm upgrade vwo "$ROOT_DIR/charts/vaultwarden-operator" --namespace vwo --reuse-values --set-json 'scope.namespaces=[]' >/dev/null
+  kubectl -n vwo rollout status deployment/vwo-vaultwarden-operator --timeout=120s >/dev/null
+  refused -n app-test get secrets
+  synced="$(last_sync app-test)"
+  sleep 15
+  [ "$(last_sync app-test)" = "$synced" ] || die "an empty list still syncs"
+  [ "$(kubectl -n vwo get pods -l app.kubernetes.io/instance=vwo -o jsonpath='{.items[*].status.containerStatuses[0].restartCount}' | tr -d ' 0')" = "" ] \
+    || die "the operator restarts with an empty list"
+  log "listed namespaces OK"
+}
+
+wait_ready_in() {
+  for _ in $(seq 1 90); do
+    [ "$(kubectl -n "$1" get vaultwardensecret "$2" -o jsonpath='{.status.ready}')" = true ] && return
+    sleep 1
+  done
+  die "$1/$2 did not become ready: $(kubectl -n "$1" get vaultwardensecret "$2" -o jsonpath='{.status}')"
+}
+
+# ---------------------------------------------------------------------------
 # Step: negative RBAC test (silent-stall symptom)
 # ---------------------------------------------------------------------------
 step_verify_rbac_gap() {
@@ -1435,20 +1555,13 @@ step_verify_rbac_gap() {
     >"$rendered"
 
   python3 - "$rendered" <<'PYEOF'
-import re, sys
+import sys
 path = sys.argv[1]
-with open(path) as f:
-    content = f.read()
-pattern = re.compile(
-    r"  # Leader election Lease\n  - apiGroups:\n      - coordination\.k8s\.io\n"
-    r"    resources:\n      - leases\n    verbs:\n(?:      - \w+\n)+",
-    re.MULTILINE,
-)
-new_content, n = pattern.subn("", content)
-if n != 1:
-    sys.exit(f"expected to strip exactly 1 leases rule, stripped {n}")
-with open(path, "w") as f:
-    f.write(new_content)
+docs = open(path).read().split("\n---\n")
+kept = [d for d in docs if not ("kind: RoleBinding" in d and "-leader" in d)]
+if len(docs) - len(kept) != 1:
+    sys.exit(f"expected to drop exactly 1 leader RoleBinding, dropped {len(docs) - len(kept)}")
+open(path, "w").write("\n---\n".join(kept))
 PYEOF
 
   kubectl apply -f "$rendered" >/dev/null
@@ -1487,6 +1600,7 @@ main() {
   step_verify_failures
   step_verify_api_key_auth
   step_verify_v2_account
+  step_verify_listed_namespaces
   step_verify_rbac_gap
   log "All e2e checks passed."
 }

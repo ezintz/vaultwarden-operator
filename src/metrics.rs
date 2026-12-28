@@ -86,6 +86,13 @@ impl Metrics {
             .remove(&(namespace.to_string(), name.to_string()));
     }
 
+    /// Forget those in `namespace`, or with `None` anywhere, that `exists` doesn't know.
+    pub fn retain(&self, namespace: Option<&str>, exists: impl Fn(&str, &str) -> bool) {
+        self.state()
+            .secrets
+            .retain(|(ns, name), _| namespace.is_some_and(|n| n != ns) || exists(ns, name));
+    }
+
     /// Render everything in the Prometheus text format.
     pub fn render(&self) -> String {
         let state = self.state();
@@ -176,6 +183,20 @@ mod tests {
         let out = Metrics::default().render();
         assert!(out.contains("\nvaultwarden_operator_leader 0\n"));
         assert!(!out.contains("vault_refresh"));
+    }
+
+    #[test]
+    fn retain_leaves_other_namespaces_alone() {
+        let m = Metrics::default();
+        let left = || m.state().secrets.keys().cloned().collect::<Vec<_>>();
+        let key = |ns: &str, name: &str| (ns.to_string(), name.to_string());
+        for (ns, name) in [("a", "gone"), ("a", "kept"), ("b", "x")] {
+            m.sync_finished(ns, name, true);
+        }
+        m.retain(Some("a"), |_, name| name == "kept");
+        assert_eq!(left(), [key("a", "kept"), key("b", "x")]);
+        m.retain(None, |ns, _| ns == "b");
+        assert_eq!(left(), [key("b", "x")]);
     }
 
     #[test]

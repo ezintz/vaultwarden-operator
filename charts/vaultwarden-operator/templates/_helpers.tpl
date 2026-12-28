@@ -71,3 +71,25 @@ Resolved container image: by digest if there is one, else by tag, which defaults
 {{- printf "%s:%s" .Values.image.repository (.Values.image.tag | default .Chart.AppVersion) }}
 {{- end }}
 {{- end }}
+
+{{/*
+The namespaces the operator works in, separated by commas, or * for all. Everything that
+grants rights uses this too, so that both always agree.
+*/}}
+{{- define "vaultwarden-operator.watchNamespaces" -}}
+{{- if eq .Values.scope.mode "ClusterWide" }}
+{{- if .Values.scope.namespaces }}
+{{- fail "scope.namespaces has no effect with scope.mode ClusterWide; remove one of them" }}
+{{- end }}
+{{- print "*" }}
+{{- else if eq .Values.scope.mode "Namespaced" }}
+{{- range .Values.scope.namespaces }}
+{{- if not (regexMatch "^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$" (toString .)) }}
+{{- fail (printf "scope.namespaces: %q is no name of a namespace" (toString .)) }}
+{{- end }}
+{{- end }}
+{{- .Values.scope.namespaces | uniq | sortAlpha | join "," }}
+{{- else }}
+{{- fail "scope.mode must be Namespaced or ClusterWide" }}
+{{- end }}
+{{- end }}

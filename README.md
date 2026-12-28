@@ -24,6 +24,7 @@ in an existing namespace `my-app`.
 - Make an account for the operator, with a long random password. Invite it to that organization only, let it
   view the collections, and confirm it. With two-step login it also needs its API key, from its
   account settings under *Security*, *Keys*.
+- The operator later gets a list of the namespaces it works in; see [Which namespaces may ask](#which-namespaces-may-ask).
 - For this example, put a login called `database` with a password into the collection `my-app`.
 
 ### 2. The operator's login
@@ -77,7 +78,7 @@ By digest, because a version in a registry can be moved. The chart names its ima
 
 ```sh
 helm install vaultwarden-operator "oci://$chart" --namespace vaultwarden-operator-system \
-  --set vault.organizationId="$ORGANIZATION" --wait
+  --set vault.organizationId="$ORGANIZATION" --set 'scope.namespaces={my-app}' --wait
 ```
 
 If Vaultwarden runs in the cluster and its pod listens on another port than 443, add that port to
@@ -103,7 +104,7 @@ kubectl -n my-app wait vws/database --for=jsonpath='{.status.ready}'=true --time
 ```
 
 The Secret `database` now has the password. If the command times out, `kubectl -n my-app describe vws database`
-says why.
+says why. If it shows no status at all, check that the namespace is in `scope.namespaces`.
 
 ## How it works
 
@@ -132,6 +133,34 @@ spec:
 ```
 
 This creates a `Secret` named `my-app-secrets` in `my-app` with `DATABASE_PASSWORD` and `API_KEY` populated from vault.
+
+### Which namespaces may ask
+
+An administrator registers a namespace before its applications can ask for anything, like a project in Argo CD.
+Registering takes two things: the namespace in the chart's values, and a collection with its name that the
+operator's account can view.
+
+```yaml
+scope:
+  namespaces: [my-app, other-app]   # default: none
+```
+
+- **Kubernetes enforces the list**: with the chart's own rights (`rbac.create`), the operator has rights in these namespaces only. Somebody who takes over the
+  operator can read and change the Secrets there, and act as the service accounts there, but not elsewhere. They
+  also get every collection the operator's account can view. Don't list a namespace whose service accounts may
+  change the whole cluster, such as `kube-system`, or the operator's own.
+- **A `VaultwardenSecret` in any other namespace is ignored** and shows no status, because the operator cannot see
+  it.
+- **Adding a namespace** restarts the operator; existing Secrets stay. The namespace has to exist first, or
+  Helm refuses the change.
+- **Removing one** leaves its Secrets as they are, but nothing updates them any more, and `READY` keeps its last
+  value. Deleting a `VaultwardenSecret` there still deletes its Secret. Right after the upgrade from 1.x, wait until
+  the namespace's resources have [lost their old finalizer](#upgrading-to-200).
+- **Several applications in one namespace** are not kept apart: whoever may create a `VaultwardenSecret` there gets
+  the whole collection. Give those that need it a namespace of their own.
+
+`scope.mode: ClusterWide` makes the operator work in all namespaces. It may then read and change every Secret in the
+cluster.
 
 ### One collection per namespace
 
@@ -225,6 +254,24 @@ with `adoptExistingSecret`: without `target.type`, it becomes `Opaque`.
 2.0.0 is the first version of this fork. Existing Secrets stay as they are during the upgrade, also those of a
 resource that no longer syncs. Before you upgrade:
 
+- **List the namespaces.** The operator works only in those in `scope.namespaces`, and by default in none; see
+  [Which namespaces may ask](#which-namespaces-may-ask). This shows the ones in use:
+
+  ```sh
+  kubectl get vws -A -o jsonpath='{range .items[*]}{.metadata.namespace}{"\n"}{end}' | sort -u
+  ```
+
+  The original operator holds each resource with a finalizer, which this version removes at the first sync. In a
+  namespace you leave out, a resource can't be deleted until you remove it yourself. This refuses if there are
+  finalizers of others too:
+
+  ```sh
+  kubectl -n "$NAMESPACE" patch vws "$NAME" --type=json -p '[
+    {"op": "test", "path": "/metadata/finalizers", "value": ["secrets.vaultwarden.io/finalizer"]},
+    {"op": "remove", "path": "/metadata/finalizers"}]'
+  ```
+- **Check rights you granted yourself.** The upgrade removes the chart's cluster-wide rights. With `rbac.create: false`,
+  or with bindings of your own for the operator's service account, those stay until you change them.
 - **Move the entries into collections.** A namespace only reads the collection that has its name, in one
   organization. Entries of the personal vault or of another organization are no longer found. The original
   operator finds entries in collections too, so you can do this first.
@@ -240,11 +287,12 @@ resource that no longer syncs. Before you upgrade:
 - **The raw manifests in `config/` are gone**, except for the CRD. Use `helm template`.
 
 The chart has a new address. `--reset-then-reuse-values` keeps your settings; `--reuse-values` would also keep
-the original's image:
+the original's image. Put your namespaces in place of `my-app,other-app`:
 
 ```sh
 helm upgrade vaultwarden-operator "oci://$chart" --namespace vaultwarden-operator-system \
-  --reset-then-reuse-values --set vault.organizationId="$ORGANIZATION" --wait
+  --reset-then-reuse-values --set vault.organizationId="$ORGANIZATION" \
+  --set 'scope.namespaces={my-app,other-app}' --wait
 ```
 
 If you set `image.repository` or `image.tag` yourself, add `--set image.repository=ghcr.io/ezintz/vaultwarden-operator`
@@ -253,7 +301,8 @@ and `--set image.tag=null`.
 `--wait` shows that the operator runs, not that it can log in. So [force a sync](#force-refresh) of a resource and see
 whether it is ready.
 
-To go back to the original 1.x, put `defaultVault` and `vault` back where you removed them. `helm history`
+Going back to the original 1.x also gives the operator its rights in the whole cluster back, and it works in all
+namespaces again. Put `defaultVault` and `vault` back where you removed them. `helm history`
 shows the number of the last revision with the chart 1.x:
 
 ```sh
@@ -455,7 +504,8 @@ Both can run side by side,
 with the same account and organization, so you can move one application at a time. The Secret stays in place all
 the while, so running pods don't notice.
 
-The collection needs the name of the application's namespace. The parts of an `ExternalSecret` become:
+The collection needs the name of the application's namespace, and the namespace has to be in
+[`scope.namespaces`](#which-namespaces-may-ask). The parts of an `ExternalSecret` become:
 
 | `ExternalSecret` | `VaultwardenSecret` |
 |---|---|
@@ -535,6 +585,7 @@ Remove External Secrets Operator only when no `ExternalSecret` is left.
 | `VAULTWARDEN_ALLOW_HTTP` | ❌ | `true` allows an address with `http://`. Everyone between the operator and Vaultwarden can then read the login and change the answers |
 | `VAULTWARDEN_CA_FILE` | ❌ | File with the certificate authority (PEM) of your Vaultwarden. Then no other authority is trusted |
 | `VAULTWARDEN_ORGANIZATION_ID` | ✅ | ID of the organization to read (see [One collection per namespace](#one-collection-per-namespace)) |
+| `WATCH_NAMESPACES` | ✅ | Namespaces to work in, separated by commas, or `*` for all. The chart sets it from `scope`, together with the rights |
 | `VAULTWARDEN_EMAIL` | ✅ | Login email |
 | `VAULTWARDEN_CREDENTIALS_DIR` | ❌ | Directory with the next three as files, read again for every login. The chart uses it. Without it, they are environment variables, and a change needs a restart |
 | `VAULTWARDEN_PASSWORD` | ✅ | Login password |
@@ -571,11 +622,12 @@ scripts/e2e-test.sh
 src/
   main.rs          Startup: env config, vault init, spawn tasks, run controller
   crd.rs           VaultwardenSecret CRD types (kube-derive + schemars)
-  controller.rs    Reconciler: finalizer, vault fetch, Secret ownership + write, status
+  controller.rs    Reconciler: vault fetch, Secret ownership + write, status
   health.rs        /healthz, /readyz, and /metrics HTTP server on :8081
   leader.rs        Leader election with a Lease
   metrics.rs       Prometheus metrics
   migrate.rs       Startup migration of pre-1.0 resources
+  scope.rs         The namespaces to work in
   vault/
     mod.rs         VaultClient: shared session, cached vault, fetch_secrets()
     collections.rs What a namespace may read: the entries of its collection, kept encrypted

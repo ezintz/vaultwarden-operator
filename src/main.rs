@@ -17,22 +17,29 @@ mod health;
 mod leader;
 mod metrics;
 mod migrate;
+mod scope;
 mod vault;
 
 use std::{future::Future, sync::Arc, time::Duration};
 
-use futures::{FutureExt, StreamExt};
+use futures::{
+    future::{join_all, try_join_all},
+    FutureExt, StreamExt, TryStreamExt,
+};
 use kube::{
-    api::{Api, ListParams},
+    api::ListParams,
     runtime::{controller::Controller, predicates, reflector, watcher, Predicate, WatchStreamExt},
     Client,
 };
 use tracing::{info, warn};
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};
 
-use controller::{error_policy, force_sync_predicate, reconcile, Context, RetryBackoff};
+use controller::{
+    error_policy, force_sync_predicate, reconcile, uid_predicate, Context, RetryBackoff,
+};
 use crd::VaultwardenSecret;
 use metrics::Metrics;
+use scope::Scope;
 use vault::{
     api_key, initialize_vault_client, CachePolicy, CredentialSource, Credentials, Login, Server,
 };
@@ -53,6 +60,15 @@ const DEFAULT_VAULT_CACHE_MIN_REFRESH_INTERVAL: Duration = Duration::from_secs(3
 /// How long running reconciles may take to finish after SIGTERM. Together with releasing
 /// the lease (up to 5s) this fits in the pod's termination grace period of 10s.
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(4);
+
+/// Pause before the next try in a listed namespace that the operator can't work in yet.
+const NAMESPACE_RETRY: Duration = Duration::from_secs(30);
+
+/// How long the check of a namespace at startup may hold up the others.
+const ACCESS_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How many resources are synced at a time. Each holds decrypted values until it is done.
+const MAX_SYNCS: usize = 10;
 
 /// Read a duration from an environment variable, falling back to `default` when the
 /// variable is unset, empty, or fails to parse (a parse failure is logged and does not
@@ -158,8 +174,7 @@ async fn main() -> anyhow::Result<()> {
             started = start(&kube_client, leadership.lease_uid, metrics) => started?,
             _ = signal.clone() => return Ok(()),
         };
-        run_controller(started, signal.clone()).await;
-        Ok(())
+        run_controllers(started, signal.clone()).await
     };
     let out_of_time = async {
         signal.clone().await;
@@ -190,14 +205,15 @@ async fn main() -> anyhow::Result<()> {
     result
 }
 
-/// What `start` hands over to `run_controller`.
+/// What `start` hands over to `run_controllers`.
 struct Started {
     ctx: Context,
+    scope: Scope,
     cache_refresh_interval: Duration,
 }
 
-/// Everything the leader does before the controller can run: read the configuration, log
-/// in to Vaultwarden, and migrate old resources.
+/// Everything the leader does before a controller can run: read the configuration and log
+/// in to Vaultwarden.
 async fn start(
     kube_client: &Client,
     device_id: String,
@@ -207,6 +223,15 @@ async fn start(
     // Configuration from environment (only read after becoming leader so standby
     // pods don't need vault credentials or establish Vaultwarden sessions)
     // ---------------------------------------------------------------------------
+    let scope = Scope::parse(&required_env("WATCH_NAMESPACES")?)
+        .map_err(|e| anyhow::anyhow!("invalid WATCH_NAMESPACES: {e}"))?;
+    match &scope {
+        Scope::Cluster => info!("working in all namespaces"),
+        Scope::Namespaces(names) if names.is_empty() => {
+            warn!("no namespace is listed, so nothing is synced")
+        }
+        Scope::Namespaces(names) => info!(?names, "working in the listed namespaces"),
+    }
     let authority = optional_env("VAULTWARDEN_CA_FILE")
         .map(|file| std::fs::read(&file).map_err(|e| anyhow::anyhow!("cannot read {file}: {e}")))
         .transpose()?;
@@ -265,17 +290,24 @@ async fn start(
 
     metrics.set_leader(cache_refresh_interval);
 
-    // Without the v1 CRD the controller would wait forever while looking healthy. Exiting
+    // Without the v1 CRD a controller would wait forever while looking healthy. Exiting
     // makes the problem visible, and the restart picks up a CRD applied in the meantime.
-    Api::<VaultwardenSecret>::all(kube_client.clone())
-        .list_metadata(&ListParams::default().limit(1))
-        .await
-        .map_err(|e| {
-            anyhow::anyhow!(
-                "cannot list VaultwardenSecrets as secrets.vaultwarden.io/v1; is the CRD of \
-                 this operator version installed? {e}"
-            )
-        })?;
+    // A listed namespace that can't be read has to wait instead, so that it doesn't stop
+    // the others; a missing one is an empty list.
+    let parts = scope.parts();
+    let checks = parts.iter().map(|namespace| async {
+        let check = check_access(kube_client, namespace.as_deref());
+        match tokio::time::timeout(ACCESS_TIMEOUT, check).await {
+            Ok(Err(e)) if namespace.is_none() || is_not_found(&e) => Some(e),
+            _ => None,
+        }
+    });
+    if let Some(e) = join_all(checks).await.into_iter().flatten().next() {
+        anyhow::bail!(
+            "cannot list VaultwardenSecrets as secrets.vaultwarden.io/v1; is the CRD of \
+             this operator version installed? {e}"
+        );
+    }
 
     // ---------------------------------------------------------------------------
     // Vault client init (fails fast → process exits if Vaultwarden is unreachable)
@@ -298,16 +330,8 @@ async fn start(
 
     info!("vault client ready");
 
-    // Rewrite resources that still use the pre-1.0 `vaultwardenSecret` alias before
-    // the controller reads them as v1, which requires `secretName`.
-    let migrated = migrate::migrate_legacy_alias(kube_client.clone())
-        .await
-        .map_err(|e| anyhow::anyhow!("VaultwardenSecret migration failed: {e}"))?;
-    if migrated > 0 {
-        info!(
-            count = migrated,
-            "migrated VaultwardenSecrets from the vaultwardenSecret alias"
-        );
+    if scope == Scope::Cluster {
+        migrate(kube_client, None).await?;
     }
 
     Ok(Started {
@@ -316,18 +340,47 @@ async fn start(
             vault: vault_client,
             metrics,
             retries: RetryBackoff::default(),
+            syncs: tokio::sync::Semaphore::new(MAX_SYNCS),
         },
+        scope,
         cache_refresh_interval,
     })
 }
 
-/// Run the background refreshes and the controller until `shutdown` resolves.
-async fn run_controller(
+async fn check_access(client: &Client, namespace: Option<&str>) -> kube::Result<()> {
+    scope::api::<VaultwardenSecret>(client.clone(), namespace)
+        .list_metadata(&ListParams::default().limit(1))
+        .await
+        .map(|_| ())
+}
+
+fn is_not_found(e: &kube::Error) -> bool {
+    matches!(e, kube::Error::Api(e) if e.code == 404)
+}
+
+/// Rewrite resources that still use the pre-1.0 `vaultwardenSecret` alias before a
+/// controller reads them as v1, which requires `secretName`.
+async fn migrate(client: &Client, namespace: Option<&str>) -> anyhow::Result<()> {
+    let migrated = migrate::migrate_legacy_alias(client.clone(), namespace)
+        .await
+        .map_err(|e| anyhow::anyhow!("VaultwardenSecret migration failed: {e}"))?;
+    if migrated > 0 {
+        info!(
+            count = migrated,
+            "migrated VaultwardenSecrets from the vaultwardenSecret alias"
+        );
+    }
+    Ok(())
+}
+
+/// Run the background refreshes and the controllers until `shutdown` resolves.
+async fn run_controllers(
     started: Started,
-    shutdown: impl Future<Output = ()> + Send + Sync + 'static,
-) {
+    shutdown: impl Future<Output = ()> + Clone + Send + Sync + 'static,
+) -> anyhow::Result<()> {
     let Started {
         ctx,
+        scope,
         cache_refresh_interval,
     } = started;
 
@@ -352,63 +405,122 @@ async fn run_controller(
     });
 
     // ---------------------------------------------------------------------------
-    // Controller
+    // Controllers: one for each listed namespace, or a single one for the cluster
     // ---------------------------------------------------------------------------
-    info!("starting controller");
-    let vws_api: Api<VaultwardenSecret> = Api::all(ctx.client.clone());
-    let secrets_api: Api<k8s_openapi::api::core::v1::Secret> = Api::all(ctx.client.clone());
+    let ctx = Arc::new(ctx);
+    let controllers = scope.parts().into_iter().map(|namespace| async {
+        run_controller(ctx.clone(), namespace, shutdown.clone()).await;
+        // Otherwise its namespace would silently no longer be served.
+        anyhow::ensure!(
+            shutdown.clone().now_or_never().is_some(),
+            "a controller stopped unexpectedly"
+        );
+        Ok(())
+    });
+    try_join_all(controllers).await?;
+    // With no namespace listed there is nothing to wait for but the end.
+    shutdown.clone().await;
+
+    info!("controllers stopped; shutting down background tasks");
+    let _ = shutdown_tx.send(true);
+    Ok(())
+}
+
+/// Watch one namespace, or with `None` the cluster, until `shutdown` resolves.
+async fn run_controller(
+    ctx: Arc<Context>,
+    namespace: Option<String>,
+    shutdown: impl Future<Output = ()> + Clone + Send + Sync + 'static,
+) {
+    let namespace = namespace.as_deref();
+    if let Some(name) = namespace {
+        let ready = async {
+            loop {
+                let result = match check_access(&ctx.client, namespace).await {
+                    Ok(()) => migrate(&ctx.client, namespace).await,
+                    Err(e) => Err(e.into()),
+                };
+                let Err(e) = result else { break };
+                warn!(namespace = name, err = %e, "cannot work in this namespace yet; retrying");
+                tokio::time::sleep(NAMESPACE_RETRY).await;
+            }
+        };
+        tokio::select! {
+            _ = ready => {}
+            _ = shutdown.clone() => return,
+        }
+    }
+
+    info!(namespace = namespace.unwrap_or("*"), "starting controller");
+    let vws_api = scope::api::<VaultwardenSecret>(ctx.client.clone(), namespace);
+    let secrets_api =
+        scope::api::<k8s_openapi::api::core::v1::Secret>(ctx.client.clone(), namespace);
 
     // Use a combined predicate to filter the VaultwardenSecret watch stream.
     // This prevents the controller from re-reconciling on its own status writes,
     // which would otherwise cause a hot reconcile loop (status patch → watch event
     // → immediate re-reconcile → status patch → …).
     //
-    // generation alone is insufficient: adding the finalizer is a metadata change that
-    // does NOT bump generation. The kube finalizer() helper adds the finalizer and then
-    // returns Action::await_change(), expecting the patch to trigger a fresh watch event.
-    // With generation-only filtering that event is dropped, stranding the object without
-    // a Secret or status until the operator restarts. Combining with finalizers lets
-    // the finalizer-add event through while still filtering status-only writes (which
-    // change neither generation nor finalizers).
-    //
     // force_sync_predicate additionally lets the force-sync annotation through (and only
     // that annotation), so `kubectl annotate vws <name> secrets.vaultwarden.io/force-sync=1`
     // triggers an immediate reconcile. Status writes don't touch it either.
     let (reader, writer) = reflector::store();
+    let store = reader.clone();
     // Small pages: a namespace could hold hundreds of objects with 256 KiB of annotations each.
     let watch = watcher::Config::default().page_size(50);
     let vws_stream = watcher(vws_api, watch.clone())
         .default_backoff()
         .reflect(writer)
+        .inspect_ok({
+            let (ctx, reader) = (ctx.clone(), reader.clone());
+            let namespace = namespace.map(str::to_string);
+            move |event| match event {
+                watcher::Event::Delete(vws) => ctx.forget(
+                    vws.metadata.namespace.as_deref(),
+                    vws.metadata.name.as_deref(),
+                ),
+                // After an interruption of the watch, deletions in between show only here.
+                watcher::Event::InitDone => ctx.retain(namespace.as_deref(), |ns, name| {
+                    reader
+                        .get(&reflector::ObjectRef::new(name).within(ns))
+                        .is_some()
+                }),
+                _ => {}
+            }
+        })
         .applied_objects()
         .predicate_filter(
             predicates::generation
-                .combine(predicates::finalizers)
+                .combine(uid_predicate)
                 .combine(force_sync_predicate),
         );
 
     Controller::for_stream(vws_stream, reader)
         // Fetches the metadata only, not the data of the cluster's Secrets.
         .owns(secrets_api, watch)
-        // Each holds decrypted values, and the entries it reads, until it is done.
-        .with_config(kube::runtime::controller::Config::default().concurrency(10))
+        .with_config(kube::runtime::controller::Config::default().concurrency(MAX_SYNCS as u16))
         .graceful_shutdown_on(shutdown)
-        .run(reconcile, error_policy, Arc::new(ctx))
-        .for_each(|result| async move {
+        .run(reconcile, error_policy, ctx.clone())
+        .for_each(|result| {
             match result {
-                Ok(obj) => tracing::debug!(?obj, "reconciled"),
+                Ok((obj, _)) => {
+                    // Deleted during the sync, which has recorded it again.
+                    if store.get(&obj).is_none() {
+                        ctx.forget(obj.namespace.as_deref(), Some(&obj.name));
+                    }
+                    tracing::debug!(?obj, "reconciled")
+                }
                 // ObjectNotFound fires when a requeue fires after the CR is already gone from
                 // the store (benign race on deletion); log at debug to avoid spurious warnings.
-                Err(e) if matches!(e, kube::runtime::controller::Error::ObjectNotFound(_)) => {
-                    tracing::debug!(err = %e, "reconcile skipped: object no longer in store")
+                Err(kube::runtime::controller::Error::ObjectNotFound(gone)) => {
+                    ctx.forget(gone.namespace.as_deref(), Some(&gone.name));
+                    tracing::debug!(%gone, "reconcile skipped: object no longer in store")
                 }
                 Err(e) => tracing::warn!(err = %e, "reconcile error"),
             }
+            std::future::ready(())
         })
         .await;
-
-    info!("controller stopped; shutting down background tasks");
-    let _ = shutdown_tx.send(true);
 }
 
 /// Returns a future that resolves on SIGTERM (unix) or ctrl-c.

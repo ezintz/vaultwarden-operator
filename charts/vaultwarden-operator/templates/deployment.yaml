@@ -41,6 +41,8 @@ spec:
                   key: VAULTWARDEN_URL
             - name: VAULTWARDEN_ORGANIZATION_ID
               value: {{ required "vault.organizationId is required: the ID of the Vaultwarden organization that has a collection for each namespace" .Values.vault.organizationId | quote }}
+            - name: WATCH_NAMESPACES
+              value: {{ include "vaultwarden-operator.watchNamespaces" . | quote }}
             - name: VAULTWARDEN_EMAIL
               valueFrom:
                 secretKeyRef:

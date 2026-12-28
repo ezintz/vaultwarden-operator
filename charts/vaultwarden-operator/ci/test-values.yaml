@@ -1,5 +1,6 @@
 # Turns on everything the chart can make.
 replicaCount: 2
+scope: {namespaces: [my-app, other-app]}
 networkPolicy:
   monitoring: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: monitoring}}}]
 image: {digest: "sha256:0000000000000000000000000000000000000000000000000000000000000000"}

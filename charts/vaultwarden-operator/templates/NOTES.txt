@@ -7,6 +7,17 @@ NOTE: CRD installation is disabled (installCRDs=false). Make sure the
 VaultwardenSecret CRD is already present in your cluster.
 {{- end }}
 
+==> Where it works
+{{ $namespaces := include "vaultwarden-operator.watchNamespaces" . }}
+{{- if eq $namespaces "*" }}
+In all namespaces. It may read and change every Secret in the cluster.
+{{- else if $namespaces }}
+Only in these namespaces: {{ $namespaces | replace "," ", " }}
+{{- else }}
+WARNING: in no namespace yet, so NOTHING IS SYNCED. List the namespaces that may ask
+for secrets in scope.namespaces.
+{{- end }}
+
 ==> Prerequisites
 
 Before the operator can start, a credentials Secret must exist:
@@ -46,4 +57,7 @@ namespace with DATABASE_PASSWORD and API_KEY populated from vault.
 ==> Checking status
 
   kubectl get vaultwardensecrets --all-namespaces
+
+If one stays without READY, check that its namespace is listed.
+
   kubectl logs -n {{ .Release.Namespace }} deployment/{{ include "vaultwarden-operator.fullname" . }}

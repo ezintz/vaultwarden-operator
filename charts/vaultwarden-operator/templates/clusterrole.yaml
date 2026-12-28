@@ -1,4 +1,5 @@
 {{- if .Values.rbac.create -}}
+# What the operator may do where it works; the bindings say where that is.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
@@ -15,18 +16,14 @@ rules:
       - get
       - list
       - watch
-      - create
-      - update
       - patch
-      - delete
   - apiGroups:
       - secrets.vaultwarden.io
     resources:
       - vaultwardensecrets/status
     verbs:
-      - get
-      - update
       - patch
+  # Needed for owner references on clusters that check them
   - apiGroups:
       - secrets.vaultwarden.io
     resources:
@@ -54,15 +51,4 @@ rules:
     verbs:
       - create
       - patch
-  # Leader election Lease
-  - apiGroups:
-      - coordination.k8s.io
-    resources:
-      - leases
-    verbs:
-      - get
-      - create
-      - update
-      - patch
-      - delete
 {{- end }}

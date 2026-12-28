@@ -35,8 +35,12 @@ which names the chart by digest: a version in a registry can be moved.
 helm install vaultwarden-operator "oci://$chart" \
   --namespace vaultwarden-operator-system \
   --create-namespace \
-  --set vault.organizationId=00000000-0000-0000-0000-000000000000  # yours
+  --set vault.organizationId=00000000-0000-0000-0000-000000000000 \
+  --set 'scope.namespaces={my-app,other-app}'
 ```
+
+Both values are yours to fill in. Only applications in the listed namespaces get secrets, and the operator has no
+rights in any other; see [Which namespaces may ask](https://github.com/ezintz/vaultwarden-operator#which-namespaces-may-ask).
 
 ## Upgrading
 
@@ -55,7 +59,7 @@ prevent accidental deletion of user resources on `helm uninstall`.
 Some versions have breaking changes. Read the notes for each one you upgrade past:
 
 - [Upgrading to 2.0.0](https://github.com/ezintz/vaultwarden-operator#upgrading-to-200), the first version of this fork:
-  one collection per namespace, `https://` required, and more
+  a list of namespaces, one collection for each, `https://` required, and more
 - [Upgrading to 1.0.0](https://github.com/ezintz/vaultwarden-operator#upgrading-to-100):
   the `vaultwardenSecret` alias is rejected, `v1alpha1` is deprecated, and Kubernetes 1.25 is required
 - [Upgrading to 0.5.0](https://github.com/ezintz/vaultwarden-operator#upgrading-to-050)
@@ -105,7 +109,9 @@ kubectl delete crd vaultwardensecrets.secrets.vaultwarden.io
 | `serviceAccount.create` | bool | `true` | Create a ServiceAccount |
 | `serviceAccount.name` | string | `""` | ServiceAccount name (generated if empty) |
 | `serviceAccount.annotations` | object | `{}` | ServiceAccount annotations |
-| `rbac.create` | bool | `true` | Create ClusterRole and ClusterRoleBinding |
+| `rbac.create` | bool | `true` | Create the operator's rights: those of `scope`, and the Lease for its leader election |
+| `scope.mode` | string | `Namespaced` | `Namespaced`: only `scope.namespaces`. `ClusterWide`: all, with the right to read and change every Secret in the cluster |
+| `scope.namespaces` | list | `[]` | Namespaces whose `VaultwardenSecret`s are synced. Each has to exist |
 | `credentials.existingSecret` | string | `vaultwarden-operator-credentials` | Name of the pre-existing credentials Secret |
 | `vault.organizationId` | string | `""` | **Required.** ID of the Vaultwarden organization to read. A namespace gets only the collection that has its name |
 | `vault.ca.configMap` | string | `""` | ConfigMap with the certificate authority (PEM) of your Vaultwarden, if it isn't a public one |
