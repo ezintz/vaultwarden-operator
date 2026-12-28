@@ -6,24 +6,25 @@
 <title>vaultwarden-operator</title>
 <meta name="description" content="Kubernetes Secrets from Vaultwarden: each namespace gets the entries of its own collection.">
 <style>
-  :root { --ink: #1d2433; --soft: #566078; --line: #b4bccd; --paper: #f7f8fb; --accent: #3a49ad; }
   * { box-sizing: border-box; margin: 0; }
-  body { background: #fff; color: var(--ink); font: 1.0625rem/1.6 -apple-system, "Segoe UI", Helvetica, Arial, sans-serif; }
-  main { max-width: 68rem; margin: 0 auto; padding: 4rem 1.5rem; }
-  h1 { font-size: 2.25rem; line-height: 1.2; }
-  p { max-width: 42rem; margin-top: 1rem; color: var(--soft); }
-  a { color: var(--accent); }
-  nav { display: flex; flex-wrap: wrap; gap: .75rem; margin: 2rem 0 3rem; }
-  nav a { padding: .55rem 1.1rem; border: 1px solid var(--line); border-radius: .6rem; color: var(--ink); font-weight: 600; text-decoration: none; }
-  nav a:first-child { background: var(--ink); border-color: var(--ink); color: #fff; }
-  nav a:hover { border-color: var(--accent); }
-  a:focus-visible, .diagram:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
-  .diagram { overflow-x: auto; border-radius: 1rem; background: var(--paper); }
+  body { background: #0d1117; color: #c9d1d9; font: 1rem/1.6 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; padding: 2rem; }
+  main { max-width: 68rem; margin: 0 auto; padding: 2.5rem; background: #161b22; border: 1px solid #30363d; border-radius: 12px; }
+  .badge { display: inline-block; margin-bottom: 1rem; padding: .2rem .6rem; background: #1f6feb33; border: 1px solid #1f6feb66; border-radius: 4px; color: #58a6ff; font-size: .72rem; font-weight: 600; letter-spacing: .05em; text-transform: uppercase; }
+  h1 { font-size: 1.8rem; line-height: 1.3; color: #e6edf3; }
+  p { max-width: 42rem; margin-top: .75rem; color: #8b949e; }
+  a { color: #58a6ff; }
+  nav { display: flex; flex-wrap: wrap; gap: 1rem; margin: 2rem 0; }
+  nav a { padding: .45rem .9rem; border: 1px solid #30363d; border-radius: 6px; font-size: .9rem; text-decoration: none; }
+  nav a:hover { border-color: #58a6ff; background: #1f6feb1a; }
+  a:focus-visible, .diagram:focus-visible { outline: 2px solid #58a6ff; outline-offset: 2px; }
+  .diagram { margin-bottom: 2rem; overflow-x: auto; border: 1px solid #30363d; border-radius: 8px; }
   .diagram img { display: block; width: 100%; min-width: 46rem; height: auto; }
+  @media (max-width: 40rem) { body { padding: 1rem; } main { padding: 1.5rem; } }
 </style>
 </head>
 <body>
 <main>
+  <div class="badge">Kubernetes operator</div>
   <h1>vaultwarden-operator</h1>
   <p>Writes entries of <a href="https://github.com/dani-garcia/vaultwarden">Vaultwarden</a> into Kubernetes
     Secrets. Each namespace gets the entries of its own collection and nothing else.</p>
