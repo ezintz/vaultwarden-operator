@@ -101,7 +101,7 @@ The operator re-fetches the vault from Vaultwarden (bypassing both the cache and
 time, with no `--overwrite` and no unique value needed (the value is ignored). Requests that
 wait at the same time share one `/api/sync` call, and forced calls are at least five seconds apart, so a namespace with
 many CRs takes a little longer: ten are synced at a time. If the forced refresh fails, the
-CR goes `Ready=false` with the reason in `status.lastSyncError`.
+CR goes `Ready=false` with the reason in `status.lastSyncError`, until the operator has read the vault again.
 
 ## Monitoring
 

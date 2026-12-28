@@ -1230,6 +1230,15 @@ EOF
 
   log "Outage: Vaultwarden is gone"
   kubectl -n vw scale deployment/vaultwarden --replicas=0 >/dev/null
+  kubectl -n vw wait --for=delete pod -l app=vaultwarden --timeout=60s >/dev/null
+  kubectl -n app-test annotate vws survivor secrets.vaultwarden.io/force-sync=1 >/dev/null
+  wait_sync_error survivor "forced vault refresh failed" 30
+  # The syncs after it read the copy, which is still young enough.
+  for _ in $(seq 1 12); do
+    [ "$(kubectl -n app-test get vws survivor -o jsonpath='{.status.ready}')" = false ] \
+      || die "a sync from the old copy hid the failed forced one"
+    sleep 1
+  done
   wait_sync_error survivor "copy of the vault is too old" 120
   check_survivor "$before" "the outage"
   kubectl -n vw scale deployment/vaultwarden --replicas=1 >/dev/null

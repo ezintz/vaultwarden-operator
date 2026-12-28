@@ -35,7 +35,8 @@ use tracing::{info, warn};
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};
 
 use controller::{
-    error_policy, force_sync_predicate, reconcile, uid_predicate, Context, RetryBackoff,
+    error_policy, force_sync_predicate, reconcile, uid_predicate, Context, FailedForcedSyncs,
+    RetryBackoff,
 };
 use crd::VaultwardenSecret;
 use metrics::Metrics;
@@ -340,6 +341,7 @@ async fn start(
             vault: vault_client,
             metrics,
             retries: RetryBackoff::default(),
+            failed_forced_syncs: FailedForcedSyncs::default(),
             syncs: tokio::sync::Semaphore::new(MAX_SYNCS),
         },
         scope,

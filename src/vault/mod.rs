@@ -234,6 +234,16 @@ impl VaultClient {
         Ok(values)
     }
 
+    /// When the copy of the vault was requested from the server.
+    pub async fn copy_requested_at(&self) -> Option<Instant> {
+        self.inner
+            .read()
+            .await
+            .vault
+            .as_ref()
+            .map(|copy| copy.requested_at)
+    }
+
     async fn usable_copy(&self) -> Result<Arc<Snapshot>, VaultError> {
         let session = self.inner.read().await;
         let copy = session.vault.as_ref().ok_or(VaultError::NotAMember)?;
@@ -281,13 +291,19 @@ impl VaultClient {
     /// bypassing the `min_refresh_interval` cooldown.
     ///
     /// `requested_at` is when the caller's request began. If another refresh already
-    /// completed after that point (e.g. `kubectl annotate --all` fanning out across many
-    /// CRs), the cache is already fresh enough and this is a no-op — so a batch collapses
-    /// into a single `/api/sync` call.
+    /// asked the server after that point (e.g. `kubectl annotate --all` fanning out across
+    /// many CRs), the cache is already fresh enough and this is a no-op — so a batch
+    /// collapses into a single `/api/sync` call. One that only completed after that point
+    /// may have read the value from before a change.
     pub async fn force_refresh(&self, requested_at: Instant) -> Result<(), VaultError> {
         let _guard = self.refresh_lock.lock().await;
 
-        if self.inner.read().await.last_refresh_at >= requested_at {
+        let read_at = {
+            let session = self.inner.read().await;
+            let copy = session.vault.as_ref();
+            copy.map_or(session.last_refresh_at, |copy| copy.requested_at)
+        };
+        if read_at >= requested_at {
             debug!("forced refresh skipped; cache already refreshed since the request");
             return Ok(());
         }
@@ -589,7 +605,7 @@ pub async fn initialize_vault_client(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::collections::tests::{collection, entry, sync_as, ORG};
     use super::cose::testing;
     use super::*;
@@ -598,12 +614,12 @@ mod tests {
 
     /// A Vaultwarden with one item, whose account can be upgraded to V2 encryption.
     #[derive(Default)]
-    struct FakeServer {
+    pub(crate) struct FakeServer {
         upgraded: AtomicBool,
         logins: AtomicUsize,
         syncs: AtomicUsize,
         /// Answers every request with status 500.
-        down: AtomicBool,
+        pub(crate) down: AtomicBool,
         no_login: AtomicBool,
         /// Answers every login and token renewal with status 400, as after a changed password.
         refuses: AtomicBool,
@@ -731,7 +747,10 @@ mod tests {
         }
     }
 
-    async fn connect(server: &Arc<FakeServer>, min_refresh_interval: Duration) -> VaultClient {
+    pub(crate) async fn connect(
+        server: &Arc<FakeServer>,
+        min_refresh_interval: Duration,
+    ) -> VaultClient {
         let credentials = CredentialSource::Fixed(Credentials {
             password: "pw".into(),
             api_key: None,
@@ -920,6 +939,22 @@ mod tests {
         let (a, b, c) = tokio::join!(force(), force(), force());
         assert!(a.is_ok() && b.is_ok() && c.is_ok());
         assert!(connected.elapsed() > FORCED_PAUSE - Duration::from_secs(1));
+        assert_eq!(server.syncs.load(Ordering::SeqCst), syncs + 1);
+    }
+
+    /// The value may have been changed after the server was asked, but before it answered.
+    #[tokio::test]
+    async fn a_refresh_that_was_already_running_does_not_count_as_forced() {
+        let server = Arc::new(FakeServer::default());
+        let client = connect(&server, Duration::ZERO).await;
+        let syncs = server.syncs.load(Ordering::SeqCst);
+        let forced_at = Instant::now();
+        {
+            let mut session = client.inner.write().await;
+            session.last_refresh_at = forced_at + Duration::from_millis(1);
+            assert!(session.vault.as_ref().unwrap().requested_at < forced_at);
+        }
+        client.force_refresh(forced_at).await.unwrap();
         assert_eq!(server.syncs.load(Ordering::SeqCst), syncs + 1);
     }
 

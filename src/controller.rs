@@ -89,6 +89,7 @@ pub struct Context {
     pub vault: VaultClient,
     pub metrics: Arc<Metrics>,
     pub retries: RetryBackoff,
+    pub failed_forced_syncs: FailedForcedSyncs,
     /// Limits the syncs of all controllers together.
     pub syncs: Semaphore,
 }
@@ -99,12 +100,70 @@ impl Context {
         let (namespace, name) = (namespace.unwrap_or_default(), name.unwrap_or_default());
         self.metrics.remove(namespace, name);
         self.retries.reset(namespace, name);
+        self.failed_forced_syncs.remove(namespace, name);
     }
 
     /// Drop what is kept about CRs in `namespace`, or with `None` anywhere, that are gone.
     pub fn retain(&self, namespace: Option<&str>, exists: impl Fn(&str, &str) -> bool) {
         self.metrics.retain(namespace, &exists);
         self.retries.retain(namespace, &exists);
+        self.failed_forced_syncs.retain(namespace, &exists);
+    }
+}
+
+/// Forced syncs whose vault refresh failed, per (namespace, name). Until the vault is read
+/// again, a sync from the older copy must not report success: whoever asked would take the
+/// old value for the new one. In memory is enough, because a new leader starts with a new
+/// copy.
+#[derive(Debug, Default)]
+pub struct FailedForcedSyncs(Mutex<HashMap<(String, String), FailedForcedSync>>);
+
+#[derive(Debug)]
+struct FailedForcedSync {
+    /// Of the CR; another one can have the same name later.
+    uid: Option<String>,
+    requested_at: Instant,
+    error: String,
+}
+
+impl FailedForcedSyncs {
+    fn add(&self, vws: &VaultwardenSecret, requested_at: Instant, error: String) {
+        let key = (vws.namespace().unwrap_or_default(), vws.name_any());
+        let failed = FailedForcedSync {
+            uid: vws.uid(),
+            requested_at,
+            error,
+        };
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key, failed);
+    }
+
+    /// The error, unless the copy was requested from the server after the forced sync was.
+    fn error(&self, vws: &VaultwardenSecret, copy_from: Option<Instant>) -> Option<String> {
+        let mut all = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let key = (vws.namespace().unwrap_or_default(), vws.name_any());
+        let failed = all.get(&key)?;
+        if failed.uid != vws.uid() || copy_from.is_some_and(|t| t >= failed.requested_at) {
+            all.remove(&key);
+            return None;
+        }
+        Some(failed.error.clone())
+    }
+
+    fn retain(&self, namespace: Option<&str>, exists: impl Fn(&str, &str) -> bool) {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(ns, name), _| namespace.is_some_and(|n| n != ns) || exists(ns, name));
+    }
+
+    fn remove(&self, namespace: &str, name: &str) {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&(namespace.to_string(), name.to_string()));
     }
 }
 
@@ -206,15 +265,19 @@ async fn reconcile_apply(
             // Don't report Ready from a cache the user explicitly asked to bypass.
             let msg = format!("forced vault refresh failed: {e}");
             warn!(vws = %name, "{msg}");
+            ctx.failed_forced_syncs.add(&vws, requested_at, msg.clone());
             set_failed_status(&vws, &ctx, &msg).await?;
             Action::requeue(
-                parse_sync_interval(&vws.spec.sync_interval).unwrap_or(DEFAULT_SYNC_INTERVAL),
+                parse_sync_interval(&vws.spec.sync_interval)
+                    .unwrap_or(DEFAULT_SYNC_INTERVAL)
+                    .min(UNAVAILABLE_REQUEUE),
             )
         }
     };
 
     // Removing the annotation changes `force_sync_predicate`'s hash, so it triggers one
-    // extra reconcile. That one takes the cheap cache-backed path above — harmless.
+    // extra reconcile, which reads the copy. After a failed refresh that is the old copy;
+    // `failed_forced_syncs` keeps that reconcile from reporting success.
     let api: Api<VaultwardenSecret> = Api::namespaced(ctx.client.clone(), &ns);
     api.patch(
         &name,
@@ -253,6 +316,9 @@ async fn sync_once(
             return Ok(Action::requeue(interval));
         }
     };
+
+    // Before the fetch, which may already use a newer copy, but never an older one.
+    let copy_from = ctx.vault.copy_requested_at().await;
 
     // All-or-nothing vault fetch; results are index-aligned with `requests`.
     let values = match ctx.vault.fetch_secrets(&ns, &requests).await {
@@ -337,6 +403,12 @@ async fn sync_once(
             return Ok(Action::requeue(interval));
         }
         other => other?,
+    }
+
+    // The Secret is written from the old copy all the same, in case somebody deleted it.
+    if let Some(error) = ctx.failed_forced_syncs.error(vws, copy_from) {
+        set_failed_status(vws, ctx, &error).await?;
+        return Ok(Action::requeue(interval.min(UNAVAILABLE_REQUEUE)));
     }
 
     // Update status: success.
@@ -1553,5 +1625,121 @@ mod tests {
         for bad in ["8761h", "100000h", "18446744073709551615h", "5é", "0s"] {
             assert!(parse_sync_interval(bad).is_err(), "{bad}");
         }
+    }
+
+    /// Keeps one resource and its Secret, and applies merge patches to the resource.
+    #[derive(Clone)]
+    struct FakeKubernetes(Arc<Mutex<(serde_json::Value, Option<serde_json::Value>)>>);
+
+    impl FakeKubernetes {
+        fn client(&self) -> Client {
+            let this = self.clone();
+            let service = tower::service_fn(move |request: http::Request<kube::client::Body>| {
+                let this = this.clone();
+                async move {
+                    let (parts, body) = request.into_parts();
+                    let body = body.collect_bytes().await.unwrap();
+                    let (status, answer) = this.respond(&parts.method, parts.uri.path(), &body);
+                    Ok::<_, std::convert::Infallible>(
+                        http::Response::builder()
+                            .status(status)
+                            .body(kube::client::Body::from(answer.to_string().into_bytes()))
+                            .unwrap(),
+                    )
+                }
+            });
+            Client::new(service, "default")
+        }
+
+        fn respond(
+            &self,
+            method: &http::Method,
+            path: &str,
+            body: &[u8],
+        ) -> (u16, serde_json::Value) {
+            let (vws, secret) = &mut *self.0.lock().unwrap();
+            let body = serde_json::from_slice(body).unwrap_or_default();
+            if path.contains("/vaultwardensecrets/") {
+                json_patch::merge(vws, &body);
+                return (200, vws.clone());
+            }
+            if path.contains("/secrets") {
+                if method != http::Method::GET {
+                    *secret = Some(body);
+                }
+                return match secret {
+                    Some(secret) => (200, secret.clone()),
+                    None => (
+                        404,
+                        json!({"kind": "Status", "apiVersion": "v1", "metadata": {}, "status": "Failure",
+                               "message": "not found", "reason": "NotFound", "code": 404}),
+                    ),
+                };
+            }
+            (201, body) // an event
+        }
+
+        fn resource(&self) -> VaultwardenSecret {
+            serde_json::from_value(self.0.lock().unwrap().0.clone()).unwrap()
+        }
+
+        fn ready_and_error(&self) -> (bool, String) {
+            let status = self.resource().status.unwrap();
+            (status.ready, status.last_sync_error)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_forced_sync_stays_visible_until_the_vault_was_read_again() {
+        let server = Arc::new(crate::vault::tests::FakeServer::default());
+        let vault = crate::vault::tests::connect(&server, Duration::from_secs(60)).await;
+        let kubernetes = FakeKubernetes(Arc::new(Mutex::new((
+            json!({
+                "apiVersion": "secrets.vaultwarden.io/v1", "kind": "VaultwardenSecret",
+                "metadata": {"name": "db", "namespace": "my-app", "uid": "u", "generation": 1,
+                             "annotations": {FORCE_SYNC_ANNOTATION: "1"}},
+                "spec": {"data": [{"key": "password", "secretName": "item"}]},
+            }),
+            None,
+        ))));
+        let client = kubernetes.client();
+        let ctx = Arc::new(Context {
+            client,
+            vault,
+            metrics: Arc::default(),
+            retries: RetryBackoff::default(),
+            failed_forced_syncs: FailedForcedSyncs::default(),
+            syncs: Semaphore::new(1),
+        });
+        let sync = || reconcile(Arc::new(kubernetes.resource()), ctx.clone());
+
+        server.down.store(true, std::sync::atomic::Ordering::SeqCst);
+        sync().await.unwrap();
+        assert!(!kubernetes
+            .resource()
+            .annotations()
+            .contains_key(FORCE_SYNC_ANNOTATION));
+
+        // Removing the annotation triggers this one, and the copy is still young enough.
+        sync().await.unwrap();
+        let (ready, error) = kubernetes.ready_and_error();
+        assert!(!ready);
+        assert!(error.contains("forced vault refresh failed"), "{error}");
+        let mut recreated = kubernetes.resource();
+        recreated.metadata.uid = Some("another".into());
+        let failed = FailedForcedSyncs::default();
+        failed.add(&kubernetes.resource(), Instant::now(), error);
+        assert!(failed.error(&kubernetes.resource(), None).is_some());
+        assert_eq!(failed.error(&recreated, None), None);
+
+        // The application still gets its Secret from the copy.
+        assert!(kubernetes.0.lock().unwrap().1.is_some());
+
+        server
+            .down
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        ctx.vault.refresh_vault_cache().await.unwrap();
+        sync().await.unwrap();
+        assert_eq!(kubernetes.ready_and_error(), (true, String::new()));
     }
 }
