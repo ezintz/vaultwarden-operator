@@ -5,7 +5,7 @@
 // account creation requires client-side crypto (master-password hashing, key
 // generation) that only the web vault / official clients perform. The web
 // vault also refuses to run over plain HTTP even on loopback, so the target
-// URL must be the HTTPS TLS proxy (see tlsproxy.js), not the raw HTTP service.
+// URL must be HTTPS.
 //
 // Usage: node register.js <httpsBaseUrl> <email> <name> <password>
 const { chromium } = require("playwright");

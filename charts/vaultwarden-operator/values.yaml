@@ -3,9 +3,11 @@ installCRDs: true
 
 image:
   # -- Container image repository.
-  repository: ghcr.io/jordanruthe/vaultwarden-operator
+  repository: ghcr.io/ezintz/vaultwarden-operator
   # -- Image tag. Defaults to the chart appVersion when empty.
   tag: ""
+  # -- Image digest; wins over the tag. A released chart has that of its image.
+  digest: ""
   # -- Image pull policy. IfNotPresent is recommended for pinned tags.
   pullPolicy: IfNotPresent
 

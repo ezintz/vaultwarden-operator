@@ -43,7 +43,7 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 
 {{/*
 Selector labels. Keep app.kubernetes.io/name fixed so the NetworkPolicy and
-Deployment selectors stay compatible with the upstream config/ manifests.
+Deployment selectors keep matching after an upgrade.
 */}}
 {{- define "vaultwarden-operator.selectorLabels" -}}
 app.kubernetes.io/name: vaultwarden-operator
@@ -62,9 +62,12 @@ ServiceAccount name.
 {{- end }}
 
 {{/*
-Resolved container image (repository:tag, falling back to appVersion).
+Resolved container image: by digest if there is one, else by tag, which defaults to appVersion.
 */}}
 {{- define "vaultwarden-operator.image" -}}
-{{- $tag := .Values.image.tag | default .Chart.AppVersion }}
-{{- printf "%s:%s" .Values.image.repository $tag }}
+{{- if .Values.image.digest }}
+{{- printf "%s@%s" .Values.image.repository .Values.image.digest }}
+{{- else }}
+{{- printf "%s:%s" .Values.image.repository (.Values.image.tag | default .Chart.AppVersion) }}
+{{- end }}
 {{- end }}

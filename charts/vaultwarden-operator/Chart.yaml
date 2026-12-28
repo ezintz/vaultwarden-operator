@@ -15,10 +15,12 @@ keywords:
   - operator
 
 sources:
+  - https://github.com/ezintz/vaultwarden-operator
   - https://github.com/jordanruthe/vaultwarden-operator
 
 maintainers:
-  - name: Jordan
+  - name: ezintz
+    url: https://github.com/ezintz
 
 annotations:
   licenses: MIT

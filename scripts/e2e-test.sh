@@ -9,17 +9,15 @@
 #      `vaultwardenSecret` alias are migrated to `secretName` at startup and
 #      sync; the deprecated v1alpha1 API still serves plain CRs (with a
 #      deprecation warning) and rejects new writes that use the alias
-#   2. vault (organization) scoping: an org and a same-named personal item
-#      with different values are seeded; a CR using `defaultVault`
-#      (case-insensitively) and a per-entry `vault` override must resolve the
-#      org copy, and a CR scoped to a nonexistent vault must fail its sync
-#      (Ready=false, lastSyncError set, no Secret written)
+#   2. isolation: a namespace gets the entries of the collection that has its name; those of
+#      another collection or of the personal vault, two entries or collections of one name,
+#      a missing collection, `defaultVault` and `vault` fail the sync and write no Secret
 #   3. status.lastSyncError actually clears once a previously-failing CR
 #      starts succeeding, rather than sticking around forever (regression
 #      test for a JSON-merge-patch bug)
 #   4. refresh-on-miss: a CR referencing a not-yet-existing vault item fails,
-#      then becomes ready shortly after the item is created -- without
-#      waiting for the ~5min background cache refresh
+#      then becomes ready shortly after the item is created -- long
+#      before its next regular sync
 #   5. force-sync: annotating a CR with secrets.vaultwarden.io/force-sync makes
 #      a rotated vault value land in seconds (bypassing the vault cache), and
 #      the operator removes the annotation so the same command is repeatable
@@ -39,24 +37,22 @@
 #  10. `spec.target`: an ArgoCD repository credential, adding/editing/removing labels
 #      and annotations while hand-added ones survive, rejected labels, recreating the
 #      Secret on a type change, and applying the target to an adopted Secret
-#  11. the namespace access policy: an unscoped CR is denied, an allowed one syncs
+#  11. failures: with Vaultwarden gone, the membership revoked or the password refused, syncs
+#      fail but the Secrets stay as they are, and all recovers without a restart
 #  12. monitoring: /metrics on the leader and a standby, and Events for a sync that
 #      fails and recovers
-#  13. the NetworkPolicy: everything above runs with it enabled (plus port 80 for the
-#      throwaway Vaultwarden), and a port it doesn't list is blocked
+#  13. the NetworkPolicy: everything above runs with it enabled, and a port it doesn't list is blocked
 #  14. V2 encryption: a second account, created on the new Vaultwarden, is used for
-#      password and API-key login and for syncing personal and organization items
+#      password and API-key login and for syncing
 #
 # Nothing here touches any real/production cluster or Vaultwarden instance;
 # everything is created in and torn down with a dedicated kind cluster.
 #
-# Usage: scripts/e2e-test.sh [--keep] [--skip-cargo] [--skip-rbac-negative] [--skip-api-key] [--fast]
+# Usage: scripts/e2e-test.sh [--keep] [--skip-cargo] [--skip-rbac-negative] [--skip-api-key]
 #   --keep               Don't delete the kind cluster / helm release on exit (debugging).
 #   --skip-cargo         Skip `cargo fmt/clippy/test` (assume already run).
 #   --skip-rbac-negative Skip the negative RBAC test (step 4 above).
 #   --skip-api-key       Skip the API-key auth test (step 3 above).
-#   --fast               Skip the ~5min wait that verifies reconciliation resumes
-#                         after failover (still verifies the lease changes hands).
 #
 # Requires: docker, kubectl, helm, node/npm, python3, openssl, go (to install kind).
 set -euo pipefail
@@ -85,21 +81,18 @@ VAULTWARDEN_NEW="vaultwarden/server:1.38.0"
 free_port() {
   python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])'
 }
-VW_HTTP_PORT="$(free_port)"
-TLS_PROXY_PORT="$(free_port)"
+VW_PORT="$(free_port)"
 
 KEEP=false
 SKIP_CARGO=false
 SKIP_RBAC_NEGATIVE=false
 SKIP_API_KEY=false
-FAST=false
 for arg in "$@"; do
   case "$arg" in
     --keep) KEEP=true ;;
     --skip-cargo) SKIP_CARGO=true ;;
     --skip-rbac-negative) SKIP_RBAC_NEGATIVE=true ;;
     --skip-api-key) SKIP_API_KEY=true ;;
-    --fast) FAST=true ;;
     *) echo "unknown argument: $arg" >&2; exit 1 ;;
   esac
 done
@@ -109,8 +102,8 @@ WORKDIR="$(mktemp -d)"
 export KUBECONFIG="$WORKDIR/kubeconfig"
 export BITWARDENCLI_APPDATA_DIR="$WORKDIR/bw"
 mkdir -p "$BITWARDENCLI_APPDATA_DIR"
+export NODE_EXTRA_CA_CERTS="$WORKDIR/ca.crt"
 PORT_FORWARD_PID=""
-TLS_PROXY_PID=""
 
 log()  { printf '\n\033[1;34m==>\033[0m %s\n' "$*"; }
 warn() { printf '\033[1;33mWARN:\033[0m %s\n' "$*" >&2; }
@@ -127,7 +120,6 @@ cleanup() {
     kubectl -n vwo logs -l app.kubernetes.io/instance=vwo --prefix --tail=30 --previous 2>/dev/null
   fi
   [ -n "$PORT_FORWARD_PID" ] && kill "$PORT_FORWARD_PID" 2>/dev/null
-  [ -n "$TLS_PROXY_PID" ] && kill "$TLS_PROXY_PID" 2>/dev/null
   if [ "$KEEP" = false ]; then
     log "Tearing down kind cluster '$CLUSTER_NAME'"
     "$KIND" delete cluster --name "$CLUSTER_NAME" >/dev/null 2>&1
@@ -199,18 +191,18 @@ step_cluster_and_image() {
   "$KIND" load docker-image "$IMAGE_TAG" --name "$CLUSTER_NAME"
 }
 
-# Forwards VW_HTTP_PORT to the current Vaultwarden pod, replacing an earlier forward.
+# Forwards VW_PORT to the current Vaultwarden pod, replacing an earlier forward.
 port_forward_vaultwarden() {
   log "Port-forwarding Vaultwarden locally"
   if [ -n "$PORT_FORWARD_PID" ]; then
     kill "$PORT_FORWARD_PID" 2>/dev/null || true
     wait "$PORT_FORWARD_PID" 2>/dev/null || true
   fi
-  kubectl -n vw port-forward svc/vaultwarden "${VW_HTTP_PORT}:80" >"$WORKDIR/port-forward.log" 2>&1 &
+  kubectl -n vw port-forward svc/vaultwarden "${VW_PORT}:443" >"$WORKDIR/port-forward.log" 2>&1 &
   PORT_FORWARD_PID=$!
   local vw_ready=false
   for _ in $(seq 1 45); do
-    curl -sf "http://127.0.0.1:${VW_HTTP_PORT}/" >/dev/null 2>&1 && { vw_ready=true; break; }
+    curl -sf --cacert "$WORKDIR/ca.crt" "https://127.0.0.1:${VW_PORT}/" >/dev/null 2>&1 && { vw_ready=true; break; }
     kill -0 "$PORT_FORWARD_PID" 2>/dev/null || die "port-forward to vaultwarden died; log:
 $(cat "$WORKDIR/port-forward.log")"
     sleep 1
@@ -224,7 +216,16 @@ $(cat "$WORKDIR/port-forward.log")"
 # ---------------------------------------------------------------------------
 step_vaultwarden() {
   log "Deploying throwaway Vaultwarden (namespace vw)"
-  kubectl create namespace vw --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+  openssl req -x509 -newkey rsa:2048 -keyout "$WORKDIR/ca.key" -out "$WORKDIR/ca.crt" -days 2 -nodes \
+    -subj "/CN=e2e CA" >/dev/null 2>&1
+  openssl req -newkey rsa:2048 -keyout "$WORKDIR/tls.key" -out "$WORKDIR/tls.csr" -nodes \
+    -subj "/CN=vaultwarden" >/dev/null 2>&1
+  openssl x509 -req -in "$WORKDIR/tls.csr" -CA "$WORKDIR/ca.crt" -CAkey "$WORKDIR/ca.key" -CAcreateserial -days 2 \
+    -extfile <(printf 'subjectAltName=DNS:vaultwarden.vw.svc.cluster.local,IP:127.0.0.1\nextendedKeyUsage=serverAuth\n') \
+    -out "$WORKDIR/tls.crt" >/dev/null 2>&1
+
+  kubectl create namespace vw >/dev/null
+  kubectl -n vw create secret tls vaultwarden-tls --cert="$WORKDIR/tls.crt" --key="$WORKDIR/tls.key" >/dev/null
   kubectl apply -n vw -f - >/dev/null <<EOF
 apiVersion: v1
 kind: PersistentVolumeClaim
@@ -254,14 +255,17 @@ spec:
           image: $VAULTWARDEN_OLD
           env:
             - { name: SIGNUPS_ALLOWED, value: "true" }
-            - { name: WEBSOCKET_ENABLED, value: "false" }
+            - { name: ROCKET_PORT, value: "443" }
+            - { name: ROCKET_TLS, value: '{certs="/tls/tls.crt",key="/tls/tls.key"}' }
           ports:
-            - containerPort: 80
-          readinessProbe: { httpGet: { path: /alive, port: 80 }, periodSeconds: 1 }
+            - containerPort: 443
+          readinessProbe: { httpGet: { path: /alive, port: 443, scheme: HTTPS }, periodSeconds: 1 }
           volumeMounts:
+            - { name: tls, mountPath: /tls }
             - { name: data, mountPath: /data }
       volumes:
         - { name: data, persistentVolumeClaim: { claimName: data } }
+        - { name: tls, secret: { secretName: vaultwarden-tls } }
 ---
 apiVersion: v1
 kind: Service
@@ -271,76 +275,63 @@ metadata:
 spec:
   selector: { app: vaultwarden }
   ports:
-    - { port: 80, targetPort: 80 }
+    - { port: 443, targetPort: 443 }
 EOF
   kubectl -n vw rollout status deployment/vaultwarden --timeout=120s
 
   port_forward_vaultwarden
 
-  # The web vault signup flow refuses plain HTTP even on loopback, so front
-  # the throwaway instance with a self-signed TLS proxy purely to satisfy it.
-  log "Starting local TLS proxy for registration"
-  openssl req -x509 -newkey rsa:2048 -keyout "$WORKDIR/key.pem" -out "$WORKDIR/cert.pem" \
-    -days 1 -nodes -subj "/CN=127.0.0.1" >/dev/null 2>&1
-  node "$E2E_DIR/tlsproxy.js" "$WORKDIR/cert.pem" "$WORKDIR/key.pem" "$TLS_PROXY_PORT" \
-    "http://127.0.0.1:${VW_HTTP_PORT}" >"$WORKDIR/tlsproxy.log" 2>&1 &
-  TLS_PROXY_PID=$!
-  local tls_ready=false
-  for _ in $(seq 1 45); do
-    curl -sfk "https://127.0.0.1:${TLS_PROXY_PORT}/" >/dev/null 2>&1 && { tls_ready=true; break; }
-    kill -0 "$TLS_PROXY_PID" 2>/dev/null || die "TLS proxy died; log:
-$(cat "$WORKDIR/tlsproxy.log")"
-    sleep 1
-  done
-  [ "$tls_ready" = true ] || die "TLS proxy not reachable after 45s; log:
-$(cat "$WORKDIR/tlsproxy.log")"
+  seed_account "$TEST_EMAIL"
+  bw_item app-test <<<'{"type":1,"name":"test-secret","login":{"username":"myuser","password":"s3cr3t-value-123","uris":[]},"fields":[]}'
+  ITEM_ID="$(bw list items --search test-secret | python3 -c 'import json,sys;print(json.load(sys.stdin)[0]["id"])')"
 
-  log "Registering throwaway test account"
-  node "$E2E_DIR/register.js" "https://127.0.0.1:${TLS_PROXY_PORT}" "$TEST_EMAIL" "$TEST_NAME" "$TEST_PASSWORD"
+  # What the namespace app-test must not get: the same name elsewhere, and names it lacks.
+  bw_item other-app <<<'{"type":1,"name":"test-secret","login":{"username":"other","password":"other-value","uris":[]},"fields":[]}'
+  bw_item other-app <<<'{"type":1,"name":"other-secret","login":{"username":"other","password":"other-value","uris":[]},"fields":[]}'
+  bw_item "" <<<'{"type":1,"name":"test-secret","login":{"username":"personal","password":"personal-value","uris":[]},"fields":[]}'
+  bw_item "" <<<'{"type":1,"name":"personal-secret","login":{"username":"personal","password":"personal-value","uris":[]},"fields":[]}'
+  bw_item app-test <<<'{"type":1,"name":"twin-secret","login":{"username":"a","password":"a","uris":[]},"fields":[]}'
+  bw_item app-test <<<'{"type":1,"name":"twin-secret","login":{"username":"b","password":"b","uris":[]},"fields":[]}'
+}
 
-  log "Seeding a test vault item via bw CLI"
+# Registers an account with an organization that has the collections the CRs need, and
+# leaves the Bitwarden CLI logged in to it.
+seed_account() {
+  local url="https://127.0.0.1:${VW_PORT}" org_id member name id encoded
+  log "Creating the account $1 and the organization '$ORG_NAME' in the web vault"
+  node "$E2E_DIR/register.js" "$url" "$1" "$TEST_NAME" "$TEST_PASSWORD"
+  node "$E2E_DIR/create-org.js" "$url" "$1" "$TEST_PASSWORD" "$ORG_NAME"
+
+  unset BW_SESSION
   bw logout >/dev/null 2>&1 || true
-  bw config server "https://127.0.0.1:${TLS_PROXY_PORT}" >/dev/null
-  # NODE_TLS_REJECT_UNAUTHORIZED=0 only trusts our own throwaway loopback
-  # proxy's self-signed cert for this session; never used against a real server.
-  BW_SESSION="$(NODE_TLS_REJECT_UNAUTHORIZED=0 bw login "$TEST_EMAIL" "$TEST_PASSWORD" --raw)"
+  bw config server "$url" >/dev/null
+  BW_SESSION="$(bw login "$1" "$TEST_PASSWORD" --raw)"
   export BW_SESSION
-  NODE_TLS_REJECT_UNAUTHORIZED=0 bw sync >/dev/null
-  local item_json="$WORKDIR/item.json"
-  cat >"$item_json" <<EOF
-{"organizationId":null,"folderId":null,"type":1,"name":"test-secret","notes":null,"favorite":false,"reprompt":0,"login":{"username":"myuser","password":"s3cr3t-value-123","totp":null,"uris":[]},"fields":[],"passwordHistory":[]}
-EOF
-  local encoded
-  encoded="$(NODE_TLS_REJECT_UNAUTHORIZED=0 bw encode <"$item_json")"
-  NODE_TLS_REJECT_UNAUTHORIZED=0 bw create item "$encoded" >/dev/null
-  ITEM_ID="$(NODE_TLS_REJECT_UNAUTHORIZED=0 bw list items --search test-secret | python3 -c 'import json,sys;print(json.load(sys.stdin)[0]["id"])')"
+  bw sync >/dev/null
 
-  # -- Vault (organization) scoping fixtures ---------------------------------
-  # Create an organization and seed the SAME item name into both the org and
-  # the personal vault with different values, so the scoped test can prove the
-  # operator picks the org copy and never falls back across vaults.
-  log "Creating organization '$ORG_NAME' via web vault"
-  node "$E2E_DIR/create-org.js" "https://127.0.0.1:${TLS_PROXY_PORT}" "$TEST_EMAIL" "$TEST_PASSWORD" "$ORG_NAME"
+  org_id="$(bw list organizations | python3 -c 'import json,sys;print(json.load(sys.stdin)[0]["id"])')"
+  member="$(bw list org-members --organizationid "$org_id" | python3 -c 'import json,sys;print(json.load(sys.stdin)[0]["id"])')"
+  echo "$org_id" >"$WORKDIR/organization"
+  # "twins" exists twice: the namespace of that name must be refused.
+  for name in app-test other-app argocd twins twins; do
+    encoded="$(bw encode <<<"{\"organizationId\":\"$org_id\",\"name\":\"$name\",\"externalId\":null,\"groups\":[],\"users\":[{\"id\":\"$member\",\"readOnly\":false,\"hidePasswords\":false,\"manage\":true}]}")"
+    id="$(bw create org-collection --organizationid "$org_id" "$encoded" | python3 -c 'import json,sys;print(json.load(sys.stdin)["id"])')"
+    echo "$id" >"$WORKDIR/collection-$name"
+  done
+  bw sync >/dev/null
+}
 
-  log "Seeding org-scoped and colliding personal vault items"
-  NODE_TLS_REJECT_UNAUTHORIZED=0 bw sync >/dev/null
-  local org_id coll_id
-  org_id="$(NODE_TLS_REJECT_UNAUTHORIZED=0 bw list organizations \
-    | python3 -c 'import json,sys;orgs=json.load(sys.stdin);print(next(o["id"] for o in orgs if o["name"]=="'"$ORG_NAME"'"))')"
-  coll_id="$(NODE_TLS_REJECT_UNAUTHORIZED=0 bw list org-collections --organizationid "$org_id" \
-    | python3 -c 'import json,sys;print(json.load(sys.stdin)[0]["id"])')"
-
-  cat >"$item_json" <<EOF
-{"organizationId":"$org_id","collectionIds":["$coll_id"],"folderId":null,"type":1,"name":"scoped-secret","notes":null,"favorite":false,"reprompt":0,"login":{"username":"orguser","password":"org-value-999","totp":null,"uris":[]},"fields":[],"passwordHistory":[]}
-EOF
-  encoded="$(NODE_TLS_REJECT_UNAUTHORIZED=0 bw encode <"$item_json")"
-  NODE_TLS_REJECT_UNAUTHORIZED=0 bw create item "$encoded" >/dev/null
-
-  cat >"$item_json" <<EOF
-{"organizationId":null,"folderId":null,"type":1,"name":"scoped-secret","notes":null,"favorite":false,"reprompt":0,"login":{"username":"personaluser","password":"personal-value-111","totp":null,"uris":[]},"fields":[],"passwordHistory":[]}
-EOF
-  encoded="$(NODE_TLS_REJECT_UNAUTHORIZED=0 bw encode <"$item_json")"
-  NODE_TLS_REJECT_UNAUTHORIZED=0 bw create item "$encoded" >/dev/null
+# Creates the item given on stdin in a collection, or in the personal vault: bw_item <collection or "">
+bw_item() {
+  local org="" collection="" encoded
+  [ -z "$1" ] || { org="$(cat "$WORKDIR/organization")"; collection="$(cat "$WORKDIR/collection-$1")"; }
+  encoded="$(ORG="$org" COLLECTION="$collection" python3 -c '
+import json, os, sys
+item = json.load(sys.stdin)
+item["organizationId"] = os.environ["ORG"] or None
+item["collectionIds"] = [os.environ["COLLECTION"]] if os.environ["COLLECTION"] else None
+print(json.dumps(item))' | bw encode)"
+  bw create item "$encoded" >/dev/null
 }
 
 # ---------------------------------------------------------------------------
@@ -360,20 +351,26 @@ step_deploy_operator() {
   log "Installing operator via Helm chart (replicaCount=2)"
   kubectl create namespace vwo --dry-run=client -o yaml | kubectl apply -f - >/dev/null
   kubectl -n vwo create secret generic vaultwarden-operator-credentials \
-    --from-literal=VAULTWARDEN_URL="http://vaultwarden.vw.svc.cluster.local" \
+    --from-literal=VAULTWARDEN_URL="https://vaultwarden.vw.svc.cluster.local" \
     --from-literal=VAULTWARDEN_EMAIL="$TEST_EMAIL" \
     --from-literal=VAULTWARDEN_PASSWORD="$TEST_PASSWORD" \
     --dry-run=client -o yaml | kubectl apply -f - >/dev/null
 
   seed_legacy_crs
 
+  # A long refresh interval, so that the steps on refresh-on-miss and force-sync show that
+  # they don't just wait for it.
+  kubectl -n vwo create configmap vault-ca --from-file=ca.crt="$WORKDIR/ca.crt" >/dev/null
   helm upgrade --install vwo "$ROOT_DIR/charts/vaultwarden-operator" \
     --namespace vwo \
+    --set vault.organizationId="$(cat "$WORKDIR/organization")" \
+    --set vault.ca.configMap=vault-ca \
+    --set vault.cacheRefreshInterval=30m \
+    --set vault.cacheMaxAge=31m \
     --set image.repository="${IMAGE_TAG%%:*}" \
     --set image.tag="${IMAGE_TAG##*:}" \
     --set image.pullPolicy=IfNotPresent \
     --set replicaCount=2 \
-    --set-json 'networkPolicy.egressPorts=[{"port":53,"protocol":"UDP"},{"port":53,"protocol":"TCP"},{"port":80,"protocol":"TCP"},{"port":6443,"protocol":"TCP"}]' \
     --wait --timeout=120s
 
   log "Applying test VaultwardenSecret CR"
@@ -506,7 +503,7 @@ step_verify_legacy_migration() {
 
   local leader
   leader="$(kubectl -n vwo get lease vaultwarden-operator-leader -o jsonpath='{.spec.holderIdentity}')"
-  kubectl -n vwo logs "$leader" | grep -q "migrated VaultwardenSecret" \
+  grep -q "migrated VaultwardenSecret" <<<"$(kubectl -n vwo logs "$leader")" \
     || die "leader $leader did not log the migration"
 
   # The operator only notices changes to Secrets that name v1 as their owner's version.
@@ -567,86 +564,61 @@ EOF
 
 
 # ---------------------------------------------------------------------------
-# Step: vault (organization) scoping
+# Step: a namespace reads only the collection that has its name
 # ---------------------------------------------------------------------------
-step_verify_vault_scoping() {
-  log "Verifying vault-scoped lookups pick the org copy over a same-named personal item"
-  # defaultVault is deliberately lowercased to prove case-insensitive matching;
-  # the second entry proves the per-entry vault override path.
-  kubectl apply -n app-test -f - >/dev/null <<EOF
+# Applies a CR that has to fail: expect_refused <namespace> <name> <one-line spec> <error>
+expect_refused() {
+  local err=""
+  kubectl apply -f - >/dev/null <<EOF
 apiVersion: secrets.vaultwarden.io/v1
 kind: VaultwardenSecret
-metadata:
-  name: test-secret-scoped
-  namespace: app-test
-spec:
-  syncInterval: "5m"
-  defaultVault: "$(echo "$ORG_NAME" | tr '[:upper:]' '[:lower:]')"
-  data:
-    - key: inherited
-      secretName: scoped-secret
-    - key: explicit
-      secretName: scoped-secret
-      vault: "$ORG_NAME"
+metadata: { name: $2, namespace: $1 }
+spec: $3
 EOF
-
-  for _ in $(seq 1 20); do
-    kubectl -n app-test get secret test-secret-scoped >/dev/null 2>&1 && break
+  for _ in $(seq 1 60); do
+    err="$(kubectl -n "$1" get vws "$2" -o jsonpath='{.status.lastSyncError}' 2>/dev/null || true)"
+    [[ "$err" == *"$4"* ]] && break
     sleep 1
   done
-
-  local ready value
-  ready="$(kubectl -n app-test get vaultwardensecret test-secret-scoped -o jsonpath='{.status.ready}')"
-  [ "$ready" = "true" ] || die "scoped VaultwardenSecret status.ready != true (got: $ready; lastSyncError: $(kubectl -n app-test get vaultwardensecret test-secret-scoped -o jsonpath='{.status.lastSyncError}'))"
-
-  value="$(kubectl -n app-test get secret test-secret-scoped -o jsonpath='{.data.inherited}' | base64 -d)"
-  [ "$value" = "org-value-999" ] || die "defaultVault-scoped lookup returned wrong copy: $value (personal collision value is personal-value-111)"
-
-  value="$(kubectl -n app-test get secret test-secret-scoped -o jsonpath='{.data.explicit}' | base64 -d)"
-  [ "$value" = "org-value-999" ] || die "vault-override lookup returned wrong copy: $value"
-
-  log "vault scoping OK (org copy selected via defaultVault and per-entry vault; personal collision ignored)"
+  [[ "$err" == *"$4"* ]] || die "expected lastSyncError of $1/$2 to contain '$4', got: $err"
+  [ "$(kubectl -n "$1" get vws "$2" -o jsonpath='{.status.ready}')" != "true" ] || die "$1/$2 is ready"
+  local secret
+  secret="$(kubectl -n "$1" get secret "$2" --ignore-not-found -o name)" || die "cannot look for Secrets"
+  [ -z "$secret" ] || die "a Secret was written for $1/$2"
 }
 
-# ---------------------------------------------------------------------------
-# Step: vault scoping negative test
-# ---------------------------------------------------------------------------
-step_verify_vault_scoping_negative() {
-  log "Verifying that a lookup scoped to a nonexistent vault fails the sync"
-  kubectl apply -n app-test -f - >/dev/null <<'EOF'
+step_verify_isolation() {
+  log "Verifying that a namespace reads only the collection that has its name"
+  kubectl create namespace other-app >/dev/null
+  kubectl create namespace twins >/dev/null
+  kubectl create namespace no-collection >/dev/null
+
+  kubectl apply -f - >/dev/null <<'EOF'
 apiVersion: secrets.vaultwarden.io/v1
 kind: VaultwardenSecret
-metadata:
-  name: test-secret-badvault
-  namespace: app-test
-spec:
-  syncInterval: "5m"
-  data:
-    - key: password
-      secretName: test-secret
-      vault: no-such-org
+metadata: { name: own, namespace: other-app }
+spec: { data: [{ key: password, secretName: test-secret }] }
 EOF
-
-  local err=""
-  for _ in $(seq 1 20); do
-    err="$(kubectl -n app-test get vaultwardensecret test-secret-badvault -o jsonpath='{.status.lastSyncError}' 2>/dev/null || true)"
-    [ -n "$err" ] && break
+  local value=""
+  for _ in $(seq 1 60); do
+    value="$(kubectl -n other-app get secret own -o jsonpath='{.data.password}' 2>/dev/null | base64 -d || true)"
+    [ -n "$value" ] && break
     sleep 1
   done
-  echo "$err" | grep -q 'vault (organization) "no-such-org" not found' \
-    || die "expected vault-not-found error in lastSyncError, got: $err"
+  [ "$value" = "other-value" ] || die "other-app did not get the entry of its own collection: '$value'"
 
-  local ready
-  ready="$(kubectl -n app-test get vaultwardensecret test-secret-badvault -o jsonpath='{.status.ready}')"
-  [ "$ready" != "true" ] || die "VaultwardenSecret with bad vault became ready"
+  expect_refused app-test foreign '{ data: [{ key: a, secretName: other-secret }] }' 'not found in collection "app-test"'
+  expect_refused app-test personal '{ data: [{ key: a, secretName: personal-secret }] }' 'not found in collection "app-test"'
+  expect_refused app-test twin-item '{ data: [{ key: a, secretName: twin-secret }] }' 'items in the collection are named'
+  expect_refused app-test default-vault "{ defaultVault: $ORG_NAME, data: [{ key: a, secretName: test-secret }] }" 'is not supported'
+  expect_refused app-test test-secret-badvault "{ data: [{ key: password, secretName: test-secret, vault: $ORG_NAME }] }" 'is not supported'
+  expect_refused twins twins '{ data: [{ key: a, secretName: test-secret }] }' 'more than one collection is named'
+  expect_refused no-collection none '{ data: [{ key: a, secretName: test-secret }] }' 'no collection is named'
 
-  kubectl -n app-test get secret test-secret-badvault >/dev/null 2>&1 \
-    && die "managed Secret was created despite the failed vault-scoped lookup"
-
-  log "vault scoping negative test OK (sync failed, no Secret written)"
-  # test-secret-badvault is left in place (Ready=false, lastSyncError set) for
-  # step_verify_status_error_clears, which fixes it and confirms the stale
-  # error is cleared rather than surviving forever.
+  # test-secret-badvault stays for step_verify_status_error_clears, which repairs it.
+  kubectl -n app-test delete vws foreign personal twin-item default-vault >/dev/null
+  kubectl delete namespace other-app twins no-collection --wait=false >/dev/null
+  log "isolation OK"
 }
 
 # ---------------------------------------------------------------------------
@@ -699,7 +671,7 @@ step_verify_monitoring() {
     out="$(pod_metrics "$pod")"
     if [ "$pod" = "$leader" ]; then
       for line in 'vaultwarden_operator_leader 1' \
-        'vaultwarden_operator_vault_refresh_interval_seconds 300' \
+        'vaultwarden_operator_vault_refresh_interval_seconds 1800' \
         'vaultwarden_operator_secret_ready{namespace="app-test",name="test-secret"} 1'; do
         grep -qxF "$line" <<<"$out" || die "leader metrics lack '$line':
 $out"
@@ -761,7 +733,7 @@ step_verify_network_policy() {
 #
 # A cache miss triggers one on-demand vault re-sync (subject to a cooldown)
 # before failing, so a just-created vault item becomes visible without
-# waiting for the ~5min background refresh. Uses a short syncInterval so the
+# waiting for the 30min background refresh. Uses a short syncInterval so the
 # reconciler retries often enough to observe the on-demand refresh land.
 # ---------------------------------------------------------------------------
 step_verify_refresh_on_miss() {
@@ -793,11 +765,9 @@ EOF
   cat >"$item_json" <<EOF
 {"organizationId":null,"folderId":null,"type":1,"name":"refresh-miss-secret","notes":null,"favorite":false,"reprompt":0,"login":{"username":"refreshuser","password":"refresh-value-789","totp":null,"uris":[]},"fields":[],"passwordHistory":[]}
 EOF
-  local encoded
-  encoded="$(NODE_TLS_REJECT_UNAUTHORIZED=0 bw encode <"$item_json")"
-  NODE_TLS_REJECT_UNAUTHORIZED=0 bw create item "$encoded" >/dev/null
+  bw_item app-test <"$item_json"
 
-  # Well under the ~5min background refresh interval, but comfortably past the
+  # Well under the 30min background refresh interval, but comfortably past the
   # ~30s on-demand refresh cooldown plus a couple of 10s reconcile retries.
   local value=""
   for _ in $(seq 1 120); do
@@ -816,7 +786,7 @@ EOF
 #
 # `kubectl annotate vws <name> secrets.vaultwarden.io/force-sync=1` must bypass
 # both the CR's syncInterval and the vault cache: a rotated vault value has to
-# land in seconds, not after the ~5min background refresh. The operator removes
+# land in seconds, not after the 30min background refresh. The operator removes
 # the annotation once handled, so the identical command must work twice in a
 # row without --overwrite.
 # ---------------------------------------------------------------------------
@@ -837,11 +807,9 @@ step_verify_force_sync() {
   cat >"$item_json" <<EOF
 {"organizationId":null,"folderId":null,"type":1,"name":"force-sync-secret","notes":null,"favorite":false,"reprompt":0,"login":{"username":"forceuser","password":"force-value-1","totp":null,"uris":[]},"fields":[],"passwordHistory":[]}
 EOF
-  local encoded
-  encoded="$(NODE_TLS_REJECT_UNAUTHORIZED=0 bw encode <"$item_json")"
-  NODE_TLS_REJECT_UNAUTHORIZED=0 bw create item "$encoded" >/dev/null
-  local item_id
-  item_id="$(NODE_TLS_REJECT_UNAUTHORIZED=0 bw list items --search force-sync-secret | python3 -c 'import json,sys;print(json.load(sys.stdin)[0]["id"])')"
+  bw_item app-test <"$item_json"
+  local item_id encoded
+  item_id="$(bw list items --search force-sync-secret | python3 -c 'import json,sys;print(json.load(sys.stdin)[0]["id"])')"
 
   # Default (5m) syncInterval on purpose: nothing but the annotation should be
   # able to refresh this Secret within the windows asserted below.
@@ -874,9 +842,9 @@ EOF
   for round in 2 3; do
     new_value="force-value-${round}"
     log "Rotating vault item to ${new_value} and force-syncing"
-    updated="$(NODE_TLS_REJECT_UNAUTHORIZED=0 bw get item "$item_id" | NEW_VALUE="$new_value" python3 -c 'import json,os,sys; d=json.load(sys.stdin); d["login"]["password"]=os.environ["NEW_VALUE"]; print(json.dumps(d))')"
-    encoded="$(echo "$updated" | NODE_TLS_REJECT_UNAUTHORIZED=0 bw encode)"
-    NODE_TLS_REJECT_UNAUTHORIZED=0 bw edit item "$item_id" "$encoded" >/dev/null
+    updated="$(bw get item "$item_id" | NEW_VALUE="$new_value" python3 -c 'import json,os,sys; d=json.load(sys.stdin); d["login"]["password"]=os.environ["NEW_VALUE"]; print(json.dumps(d))')"
+    encoded="$(echo "$updated" | bw encode)"
+    bw edit item "$item_id" "$encoded" >/dev/null
 
     # The exact same command each round (no --overwrite) proves repeatability;
     # it only succeeds if the operator removed the previous annotation.
@@ -917,25 +885,24 @@ step_verify_failover() {
   [ -n "$new_holder" ] && [ "$new_holder" != "$old_holder" ] || die "no new leader took over after deleting $old_holder"
   log "failover OK: leadership moved from $old_holder to $new_holder"
 
-  if [ "$FAST" = true ]; then
-    warn "Skipping post-failover reconcile propagation check (--fast); lease handoff was verified above"
-    return
-  fi
-
-  log "Rotating vault item to verify reconciliation resumes under new leader (waits for the 5min cache refresh)"
+  log "Rotating a vault item to verify that the new leader syncs"
   local updated
-  updated="$(NODE_TLS_REJECT_UNAUTHORIZED=0 bw get item "$ITEM_ID" | python3 -c 'import json,sys; d=json.load(sys.stdin); d["login"]["password"]="rotated-value-456"; print(json.dumps(d))')"
+  updated="$(bw get item "$ITEM_ID" | python3 -c 'import json,sys; d=json.load(sys.stdin); d["login"]["password"]="rotated-value-456"; print(json.dumps(d))')"
   local encoded
-  encoded="$(echo "$updated" | NODE_TLS_REJECT_UNAUTHORIZED=0 bw encode)"
-  NODE_TLS_REJECT_UNAUTHORIZED=0 bw edit item "$ITEM_ID" "$encoded" >/dev/null
+  encoded="$(echo "$updated" | bw encode)"
+  bw edit item "$ITEM_ID" "$encoded" >/dev/null
 
-  local value=""
-  for _ in $(seq 1 330); do
-    value="$(kubectl -n app-test get secret test-secret -o jsonpath='{.data.password}' | base64 -d)"
-    [ "$value" = "rotated-value-456" ] && break
-    sleep 1
-  done
-  [ "$value" = "rotated-value-456" ] || die "secret did not pick up rotated value after failover (got: $value)"
+  # A second CR, whose Secret can only come from the new leader.
+  kubectl apply -f - >/dev/null <<'EOF'
+apiVersion: secrets.vaultwarden.io/v1
+kind: VaultwardenSecret
+metadata:
+  name: after-failover
+  namespace: app-test
+  annotations: { secrets.vaultwarden.io/force-sync: "1" }
+spec: { data: [{ key: password, secretName: test-secret }] }
+EOF
+  wait_secret_value after-failover password "rotated-value-456"
   log "post-failover reconciliation OK"
 }
 
@@ -947,10 +914,10 @@ secret_value() {
   kubectl -n app-test get secret "$1" -o "jsonpath={.data.$2}" 2>/dev/null | base64 -d 2>/dev/null || true
 }
 
-# Waits until the CR's lastSyncError contains the given text.
+# Waits until the CR's lastSyncError contains the given text: wait_sync_error <name> <text> [<seconds>]
 wait_sync_error() {
   local err=""
-  for _ in $(seq 1 60); do
+  for _ in $(seq 1 "${3:-60}"); do
     err="$(kubectl -n app-test get vaultwardensecret "$1" -o jsonpath='{.status.lastSyncError}' 2>/dev/null || true)"
     [[ "$err" == *"$2"* ]] && return 0
     sleep 1
@@ -971,12 +938,11 @@ wait_secret_value() {
 
 step_verify_sources_and_ownership() {
   log "Verifying notes/uri/customField sources"
-  local item_json="$WORKDIR/sources-item.json" encoded
+  local item_json="$WORKDIR/sources-item.json"
   cat >"$item_json" <<'EOF'
 {"organizationId":null,"folderId":null,"type":1,"name":"sources-secret-full","notes":"line 1\nline 2","favorite":false,"reprompt":0,"login":{"username":"srcuser","password":"srcpass","totp":null,"uris":[{"match":null,"uri":"https://s3.example.com"}]},"fields":[{"name":"bucket","value":"backups","type":0}],"passwordHistory":[]}
 EOF
-  encoded="$(NODE_TLS_REJECT_UNAUTHORIZED=0 bw encode <"$item_json")"
-  NODE_TLS_REJECT_UNAUTHORIZED=0 bw create item "$encoded" >/dev/null
+  bw_item app-test <"$item_json"
 
   # A Secret the CR doesn't own must survive until adoption is requested.
   kubectl -n app-test create secret generic test-sources --from-literal=theirs=keep-me >/dev/null
@@ -1068,12 +1034,11 @@ patch_target() {
 
 step_verify_target() {
   log "Verifying spec.target with an ArgoCD repository credential"
-  local item_json="$WORKDIR/target-item.json" encoded
+  local item_json="$WORKDIR/target-item.json"
   cat >"$item_json" <<'EOF'
 {"organizationId":null,"folderId":null,"type":1,"name":"argocd-gitea-lugnote","notes":null,"favorite":false,"reprompt":0,"login":{"username":"argocd","password":"gitea-token","totp":null,"uris":[{"match":null,"uri":"https://git.home.shdw.pw/jordan/LugNote.git"}]},"fields":[],"passwordHistory":[]}
 EOF
-  encoded="$(NODE_TLS_REJECT_UNAUTHORIZED=0 bw encode <"$item_json")"
-  NODE_TLS_REJECT_UNAUTHORIZED=0 bw create item "$encoded" >/dev/null
+  bw_item argocd <"$item_json"
 
   kubectl create namespace argocd >/dev/null
   kubectl apply -f - >/dev/null <<'EOF'
@@ -1188,31 +1153,114 @@ EOF
 }
 
 # ---------------------------------------------------------------------------
-# Step: namespace access policy
+# Step: outage, revoked membership, refused credentials
 # ---------------------------------------------------------------------------
-step_verify_access_policy() {
-  log "Verifying the namespace access policy"
-  helm upgrade vwo "$ROOT_DIR/charts/vaultwarden-operator" \
-    --namespace vwo --reuse-values \
-    --set-json "vault.accessPolicy={\"app-test\":[\"$ORG_NAME\"]}" \
-    --wait --timeout=120s >/dev/null
+# Runs SQL on the database of Vaultwarden.
+vault_sql() {
+  kubectl -n vw exec -i vault-db -- python3 - "$1" <<'PYEOF'
+import sqlite3, sys
+db = sqlite3.connect("/data/db.sqlite3", timeout=20)
+changed = db.execute(sys.argv[1]).rowcount
+db.commit()
+sys.exit(changed < 1)
+PYEOF
+}
 
-  # test-secret has no vault, so it could reach the whole account: denied.
-  wait_sync_error test-secret "access policy"
-
-  # test-secret-scoped only reads the allowed organization: still syncs.
-  kubectl -n app-test annotate --overwrite vaultwardensecret test-secret-scoped \
-    secrets.vaultwarden.io/force-sync=1 >/dev/null
-  local ann="pending" ready
-  for _ in $(seq 1 60); do
-    ann="$(kubectl -n app-test get vaultwardensecret test-secret-scoped -o jsonpath='{.metadata.annotations.secrets\.vaultwarden\.io/force-sync}')"
-    [ -z "$ann" ] && break
+wait_ready() {
+  for _ in $(seq 1 "$2"); do
+    [ "$(kubectl -n app-test get vws "$1" -o jsonpath='{.status.ready}')" = "true" ] && return 0
     sleep 1
   done
-  [ -z "$ann" ] || die "force-sync of test-secret-scoped was not handled under the access policy"
-  ready="$(kubectl -n app-test get vaultwardensecret test-secret-scoped -o jsonpath='{.status.ready}')"
-  [ "$ready" = "true" ] || die "CR scoped to an allowed organization is not ready under the access policy"
-  log "access policy OK (unscoped CR denied, allowed organization still syncs)"
+  die "$1 did not recover: $(kubectl -n app-test get vws "$1" -o jsonpath='{.status.lastSyncError}')"
+}
+
+step_verify_failures() {
+  log "Verifying that failures leave Secrets in place and end without a restart"
+  helm upgrade vwo "$ROOT_DIR/charts/vaultwarden-operator" --namespace vwo --reuse-values \
+    --set vault.cacheRefreshInterval=15s --set vault.cacheMaxAge=45s --wait --timeout=120s >/dev/null
+  kubectl apply -f - >/dev/null <<EOF
+apiVersion: v1
+kind: Pod
+metadata: { name: vault-db, namespace: vw }
+spec:
+  containers:
+    - name: python
+      image: python:3.14-alpine
+      command: [sleep, "3600"]
+      volumeMounts: [{ name: data, mountPath: /data }]
+  volumes:
+    - { name: data, persistentVolumeClaim: { claimName: data } }
+EOF
+  kubectl -n vw wait --for=condition=Ready pod/vault-db --timeout=120s >/dev/null
+  # Syncs often, so that it notices each failure.
+  kubectl apply -f - >/dev/null <<'EOF'
+apiVersion: secrets.vaultwarden.io/v1
+kind: VaultwardenSecret
+metadata: { name: survivor, namespace: app-test }
+spec: { syncInterval: 10s, data: [{ key: username, secretName: test-secret, field: username }] }
+EOF
+  wait_secret_value survivor username myuser
+  local before pods
+  before="$(kubectl -n app-test get secret survivor -o jsonpath='{.metadata.uid} {.metadata.resourceVersion} {.data}')"
+  pods="$(operator_pods)"
+
+  log "Outage: Vaultwarden is gone"
+  kubectl -n vw scale deployment/vaultwarden --replicas=0 >/dev/null
+  wait_sync_error survivor "copy of the vault is too old" 120
+  check_survivor "$before" "the outage"
+  kubectl -n vw scale deployment/vaultwarden --replicas=1 >/dev/null
+  kubectl -n vw rollout status deployment/vaultwarden --timeout=120s >/dev/null
+  wait_ready survivor 150
+
+  log "The operator's account loses its membership"
+  # Vaultwarden marks a revoked member by taking 128 off its status.
+  vault_sql "UPDATE users_organizations SET status = status - 128" || die "could not revoke the membership"
+  wait_sync_error survivor "not a member" 60
+  check_survivor "$before" "the revoked membership"
+  vault_sql "UPDATE users_organizations SET status = status + 128" || die "could not restore the membership"
+  wait_ready survivor 150
+
+  log "Vaultwarden refuses the password, then the Secret gets the right one"
+  kubectl -n vwo patch secret vaultwarden-operator-credentials --type=merge \
+    -p '{"stringData":{"VAULTWARDEN_PASSWORD":"not-the-password"}}' >/dev/null
+  sleep 90 # until the kubelet has passed it on
+  # Ends all sessions the way a changed password does: new stamp, new refresh tokens.
+  vault_sql "UPDATE users SET security_stamp = lower(hex(randomblob(16))) WHERE email = '$TEST_EMAIL'" \
+    || die "could not end the access tokens"
+  vault_sql "UPDATE devices SET refresh_token = lower(hex(randomblob(32)))" || die "could not end the refresh tokens"
+  wait_sync_error survivor "copy of the vault is too old" 120
+  check_survivor "$before" "the refused password"
+  local leader logs
+  leader="$(kubectl -n vwo get lease vaultwarden-operator-leader -o jsonpath='{.spec.holderIdentity}')"
+  logs="$(kubectl -n vwo logs "$leader")"
+  grep -q "Vaultwarden refuses the email, the password" <<<"$logs" || die "the log does not name the refused login"
+  ! grep -q -e "not-the-password" -e "$TEST_PASSWORD" -e "s3cr3t-value-123" <<<"$logs" || die "the log contains a secret"
+  kubectl -n vwo patch secret vaultwarden-operator-credentials --type=merge \
+    -p "{\"stringData\":{\"VAULTWARDEN_PASSWORD\":\"$TEST_PASSWORD\"}}" >/dev/null
+  wait_ready survivor 240
+  check_survivor "$before" "the changed password"
+
+  [ "$(operator_pods)" = "$pods" ] || die "an operator pod was restarted"
+  kubectl -n app-test delete vws survivor --wait=false >/dev/null
+  kubectl -n vw delete pod vault-db --now >/dev/null
+  port_forward_vaultwarden
+  bw login --check >/dev/null 2>&1 || true
+  bw logout >/dev/null 2>&1 || true
+  unset BW_SESSION
+  BW_SESSION="$(bw login "$TEST_EMAIL" "$TEST_PASSWORD" --raw)"
+  export BW_SESSION
+  bw sync >/dev/null
+  log "failures OK (Secrets stayed the same, and syncs recovered without a restart)"
+}
+
+operator_pods() {
+  kubectl -n vwo get pods -l app.kubernetes.io/instance=vwo \
+    -o jsonpath='{range .items[*]}{.metadata.uid}{.status.containerStatuses[0].restartCount}{"\n"}{end}' | sort
+}
+
+check_survivor() {
+  [ "$(kubectl -n app-test get secret survivor -o jsonpath='{.metadata.uid} {.metadata.resourceVersion} {.data}')" = "$1" ] \
+    || die "$2 changed the Secret"
 }
 
 # ---------------------------------------------------------------------------
@@ -1223,13 +1271,15 @@ set_credentials() {
   local extra=()
   [ $# -eq 1 ] || extra=(--from-literal=VAULTWARDEN_CLIENT_ID="$2" --from-literal=VAULTWARDEN_CLIENT_SECRET="$3")
   kubectl -n vwo create secret generic vaultwarden-operator-credentials \
-    --from-literal=VAULTWARDEN_URL="http://vaultwarden.vw.svc.cluster.local" \
+    --from-literal=VAULTWARDEN_URL="https://vaultwarden.vw.svc.cluster.local" \
     --from-literal=VAULTWARDEN_EMAIL="$1" \
     --from-literal=VAULTWARDEN_PASSWORD="$TEST_PASSWORD" \
     "${extra[@]}" \
     --dry-run=client -o yaml | kubectl apply -f - >/dev/null
 
-  # The chart already references both API keys as optional, so a restart is enough.
+  helm upgrade vwo "$ROOT_DIR/charts/vaultwarden-operator" --namespace vwo --reuse-values \
+    --set vault.organizationId="$(cat "$WORKDIR/organization")" >/dev/null
+  # Another email needs a restart.
   log "Restarting operator to pick up the credentials Secret"
   kubectl -n vwo rollout restart deployment/vwo-vaultwarden-operator >/dev/null
   kubectl -n vwo rollout status deployment/vwo-vaultwarden-operator --timeout=120s >/dev/null
@@ -1238,7 +1288,7 @@ set_credentials() {
 # Fetches an API key for the account and waits until the operator has logged in with it.
 switch_to_api_key() {
   local api_key_json client_id client_secret
-  api_key_json="$(node "$E2E_DIR/get-api-key.js" "https://127.0.0.1:${TLS_PROXY_PORT}" "$1" "$TEST_PASSWORD")"
+  api_key_json="$(node "$E2E_DIR/get-api-key.js" "https://127.0.0.1:${VW_PORT}" "$1" "$TEST_PASSWORD")"
   client_id="$(echo "$api_key_json" | python3 -c 'import json,sys; print(json.load(sys.stdin)["clientId"])')"
   client_secret="$(echo "$api_key_json" | python3 -c 'import json,sys; print(json.load(sys.stdin)["clientSecret"])')"
   [ -n "$client_id" ] && [ -n "$client_secret" ] || die "failed to obtain an API key for $1"
@@ -1251,7 +1301,7 @@ switch_to_api_key() {
   local vault_ready=false
   for _ in $(seq 1 30); do
     holder="$(kubectl -n vwo get lease vaultwarden-operator-leader -o jsonpath='{.spec.holderIdentity}' 2>/dev/null || true)"
-    if [ -n "$holder" ] && kubectl -n vwo logs "$holder" 2>/dev/null | grep -c -e "using API-key" -e "vault client ready" | grep -qx 2; then
+    if [ -n "$holder" ] && [ "$(kubectl -n vwo logs "$holder" 2>/dev/null | grep -c -e "using API-key" -e "vault client ready")" = 2 ]; then
       vault_ready=true
       break
     fi
@@ -1274,14 +1324,14 @@ step_verify_api_key_auth() {
   # Keys > "View API key" flow via get-api-key.js.
   switch_to_api_key "$TEST_EMAIL"
 
-  log "Confirming reconciliation still works over API-key auth"
-  local value=""
-  for _ in $(seq 1 30); do
-    value="$(kubectl -n app-test get secret test-secret -o jsonpath='{.data.password}' 2>/dev/null | base64 -d 2>/dev/null || true)"
-    [ -n "$value" ] && break
-    sleep 1
-  done
-  [ -n "$value" ] || die "reconciliation did not produce a secret after switching to API-key auth"
+  log "Confirming that a new resource syncs over API-key auth"
+  kubectl apply -f - >/dev/null <<'EOF'
+apiVersion: secrets.vaultwarden.io/v1
+kind: VaultwardenSecret
+metadata: { name: over-api-key, namespace: app-test }
+spec: { data: [{ key: password, secretName: test-secret }] }
+EOF
+  wait_secret_value over-api-key password "rotated-value-456"
   log "API-key auth OK: operator authenticated via VAULTWARDEN_CLIENT_ID/CLIENT_SECRET and reconciled"
 }
 
@@ -1292,32 +1342,8 @@ step_verify_api_key_auth() {
 # its values. The operator stays on it for the steps that follow.
 step_verify_v2_account() {
   log "Creating an account with V2 encryption"
-  local url="https://127.0.0.1:${TLS_PROXY_PORT}"
-  node "$E2E_DIR/register.js" "$url" "$V2_EMAIL" "$TEST_NAME" "$TEST_PASSWORD"
-  node "$E2E_DIR/create-org.js" "$url" "$V2_EMAIL" "$TEST_PASSWORD" "$ORG_NAME"
-
-  # A separate CLI profile. The subshell keeps its session out of the other steps.
-  mkdir -p "$WORKDIR/bw-v2"
-  (
-    export BITWARDENCLI_APPDATA_DIR="$WORKDIR/bw-v2" NODE_TLS_REJECT_UNAUTHORIZED=0
-    unset BW_SESSION
-    bw config server "$url" >/dev/null
-    BW_SESSION="$(bw login "$V2_EMAIL" "$TEST_PASSWORD" --raw)"
-    export BW_SESSION
-    bw sync >/dev/null
-
-    local org_id coll_id item encoded
-    org_id="$(bw list organizations | python3 -c 'import json,sys;print(json.load(sys.stdin)[0]["id"])')"
-    coll_id="$(bw list org-collections --organizationid "$org_id" \
-      | python3 -c 'import json,sys;print(json.load(sys.stdin)[0]["id"])')"
-    for item in \
-      '{"type":1,"name":"test-secret","notes":"v2-notes","login":{"username":"v2-user","password":"v2-password","uris":[]},"fields":[{"name":"TOKEN","value":"v2-token","type":1}]}' \
-      '{"type":1,"name":"scoped-secret","notes":null,"login":{"username":"v2-user","password":"v2-personal","uris":[]},"fields":[]}' \
-      "{\"type\":1,\"name\":\"scoped-secret\",\"organizationId\":\"$org_id\",\"collectionIds\":[\"$coll_id\"],\"notes\":null,\"login\":{\"username\":\"v2-org-user\",\"password\":\"v2-org\",\"uris\":[]},\"fields\":[]}"; do
-      encoded="$(bw encode <<<"$item")"
-      bw create item "$encoded" >/dev/null
-    done
-  )
+  seed_account "$V2_EMAIL"
+  bw_item app-test <<<'{"type":1,"name":"test-secret","notes":"v2-notes","login":{"username":"v2-user","password":"v2-password","uris":[]},"fields":[{"name":"TOKEN","value":"v2-token","type":1}]}'
 
   # Make sure this tests what it says: otherwise a change in the web vault or in the
   # server's defaults could silently turn this into another V1 account.
@@ -1334,8 +1360,6 @@ PYEOF
   set_credentials "$V2_EMAIL"
   wait_secret_value test-secret password "v2-password"
   wait_secret_value test-secret field_username "v2-user"
-  wait_secret_value test-secret-scoped inherited "v2-org"
-  wait_secret_value test-secret-scoped explicit "v2-org"
 
   if [ "$SKIP_API_KEY" = true ]; then
     warn "Skipping API-key login of the V2 account (--skip-api-key)"
@@ -1360,7 +1384,7 @@ spec:
 EOF
   wait_secret_value v2-sources notes "v2-notes"
   wait_secret_value v2-sources token "v2-token"
-  log "V2 encryption OK (personal and organization items, notes and custom fields)"
+  log "V2 encryption OK (notes and custom fields)"
 }
 
 # ---------------------------------------------------------------------------
@@ -1372,7 +1396,7 @@ step_verify_rbac_gap() {
 
   kubectl create namespace vwo-norbac --dry-run=client -o yaml | kubectl apply -f - >/dev/null
   kubectl -n vwo-norbac create secret generic vaultwarden-operator-credentials \
-    --from-literal=VAULTWARDEN_URL="http://vaultwarden.vw.svc.cluster.local" \
+    --from-literal=VAULTWARDEN_URL="https://vaultwarden.vw.svc.cluster.local" \
     --from-literal=VAULTWARDEN_EMAIL="$TEST_EMAIL" \
     --from-literal=VAULTWARDEN_PASSWORD="$TEST_PASSWORD" \
     --dry-run=client -o yaml | kubectl apply -f - >/dev/null
@@ -1383,6 +1407,7 @@ step_verify_rbac_gap() {
     --set image.repository="${IMAGE_TAG%%:*}" \
     --set image.tag="${IMAGE_TAG##*:}" \
     --set image.pullPolicy=IfNotPresent \
+    --set vault.organizationId="$(cat "$WORKDIR/organization")" \
     --set replicaCount=1 \
     --set networkPolicy.enabled=false \
     --set installCRDs=false \
@@ -1411,9 +1436,9 @@ PYEOF
   sleep 10
   local logs
   logs="$(kubectl -n vwo-norbac logs deployment/vwo-norbac-vaultwarden-operator --tail=10)"
-  echo "$logs" | grep -q "Forbidden" || die "expected Forbidden lease errors, got:
+  grep -q "Forbidden" <<<"$logs" || die "expected Forbidden lease errors, got:
 $logs"
-  echo "$logs" | grep -q "running as leader" && die "operator became leader despite missing RBAC (test invalid)"
+  grep -q "running as leader" <<<"$logs" && die "operator became leader despite missing RBAC (test invalid)"
   log "RBAC-gap symptom reproduced: pod is Ready but stuck retrying (Forbidden), never reconciles"
 
   kubectl delete namespace vwo-norbac --wait=false >/dev/null
@@ -1429,8 +1454,7 @@ main() {
   step_verify_happy_path
   step_verify_legacy_migration
   step_verify_v1alpha1_api
-  step_verify_vault_scoping
-  step_verify_vault_scoping_negative
+  step_verify_isolation
   step_verify_status_error_clears
   step_verify_monitoring
   step_verify_network_policy
@@ -1439,9 +1463,9 @@ main() {
   step_verify_sources_and_ownership
   step_verify_target
   step_verify_failover
+  step_verify_failures
   step_verify_api_key_auth
   step_verify_v2_account
-  step_verify_access_policy
   step_verify_rbac_gap
   log "All e2e checks passed."
 }

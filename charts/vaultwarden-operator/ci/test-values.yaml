@@ -1,0 +1,10 @@
+# Turns on everything the chart can make.
+replicaCount: 2
+image: {digest: "sha256:0000000000000000000000000000000000000000000000000000000000000000"}
+vault:
+  organizationId: 11111111-1111-4111-8111-111111111111
+  ca: {configMap: vault-ca}
+  allowHttp: true
+  cacheRefreshInterval: 1m
+  cacheMaxAge: 5m
+  minRefreshInterval: 30s

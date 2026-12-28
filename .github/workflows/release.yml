@@ -1,0 +1,82 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions: {}
+
+# With this, a failure in a pipe fails the step.
+defaults: {run: {shell: bash}}
+
+jobs:
+  tag:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Accept only a new, signed tag of a commit on main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          fail() { echo "::error::$1"; exit 1; }
+          [[ $GITHUB_REF =~ ^refs/tags/v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?$ ]] || fail "$GITHUB_REF_NAME is no version"
+          api=repos/$GITHUB_REPOSITORY
+          released=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 1000 --json tagName --jq 'any(.[]; .tagName == env.GITHUB_REF_NAME)')
+          [ "$released" = false ] || fail "$GITHUB_REF_NAME is already released"
+          tag=$(gh api "$api/git/ref/tags/$GITHUB_REF_NAME" --jq '.object | select(.type == "tag").sha')
+          [ -n "$tag" ] || fail "$GITHUB_REF_NAME is no annotated tag"
+          signed=$(gh api "$api/git/tags/$tag" --jq '.verification.verified and .object.sha == env.GITHUB_SHA')
+          [ "$signed" = true ] || fail "GitHub cannot verify the signature of $GITHUB_REF_NAME"
+          position=$(gh api "$api/compare/main...$GITHUB_SHA" --jq .status)
+          [[ $position = identical || $position = behind ]] || fail "$GITHUB_SHA is not on main"
+
+  checks:
+    needs: tag
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci.yml
+
+  build:
+    needs: checks
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    uses: ./.github/workflows/build.yml
+
+  release:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      packages: read
+      attestations: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      IMAGE: ${{ needs.build.outputs.image }}
+      CHART: ${{ needs.build.outputs.chart }}
+    steps:
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Verify both as the README says
+        run: |
+          for artifact in "$IMAGE" "$CHART"; do
+            gh attestation verify "oci://$artifact" --repo "$GH_REPO" \
+              --signer-workflow "$GH_REPO/.github/workflows/build.yml" \
+              --source-ref "$GITHUB_REF" --source-digest "$GITHUB_SHA" --deny-self-hosted-runners
+          done
+      # The last step, because an immutable release cannot be corrected.
+      - name: Publish the release
+        run: |
+          options=()
+          [[ $GITHUB_REF_NAME != *-* ]] || options+=(--prerelease)
+          printf '%s\n' "$IMAGE" "$CHART" > digests.txt
+          gh release create "$GITHUB_REF_NAME" digests.txt --verify-tag --generate-notes "${options[@]}"

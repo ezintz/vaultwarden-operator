@@ -322,14 +322,13 @@ fails for a different reason, or recovers. `kubectl describe vws <name>` shows t
 
 ## Install via Helm
 
-The easiest way to deploy the operator is via the Helm chart published on GitHub Pages.
+The chart is in the GitHub container registry; the [releases](https://github.com/ezintz/vaultwarden-operator/releases)
+list its versions. It names its image by digest.
 
 ```sh
-helm repo add vaultwarden-operator https://jordanruthe.github.io/vaultwarden-operator
-helm repo update
-
-# Create credentials Secret first (see below), then:
-helm install vaultwarden-operator vaultwarden-operator/vaultwarden-operator \
+# Create the credentials Secret first (see below), then:
+helm install vaultwarden-operator oci://ghcr.io/ezintz/charts/vaultwarden-operator \
+  --version 2.0.0 \
   --namespace vaultwarden-operator-system \
   --create-namespace \
   --set vault.organizationId=00000000-0000-0000-0000-000000000000  # yours
@@ -337,15 +336,7 @@ helm install vaultwarden-operator vaultwarden-operator/vaultwarden-operator \
 
 See [`charts/vaultwarden-operator/README.md`](charts/vaultwarden-operator/README.md) for the full values reference.
 
-## Deployment (raw manifests)
-
-### 1. Install the CRD
-
-```sh
-kubectl apply -f config/crd/vaultwardensecret.yaml
-```
-
-### 2. Create the credentials Secret
+### The credentials Secret
 
 ```sh
 kubectl create namespace vaultwarden-operator-system
@@ -359,20 +350,9 @@ kubectl create secret generic vaultwarden-operator-credentials \
 
 For API-key auth (bypasses 2FA), also add `VAULTWARDEN_CLIENT_ID` and `VAULTWARDEN_CLIENT_SECRET` to the above Secret. They are used when both are present; the operator logs `using API-key (client_credentials) grant` at startup.
 
-### 3. Apply RBAC and Deployment
+### Without Helm in the cluster
 
-Set `VAULTWARDEN_ORGANIZATION_ID` in `config/manager/deployment.yaml` to the ID of your organization.
-
-```sh
-kubectl apply -f config/rbac/
-kubectl apply -f config/manager/
-```
-
-### 4. Apply VaultwardenSecret resources
-
-```sh
-kubectl apply -f your-vaultwardensecret.yaml
-```
+`helm template` takes the same arguments and prints the manifests, for `kubectl apply` or GitOps.
 
 ## Environment variables
 
@@ -383,7 +363,7 @@ kubectl apply -f your-vaultwardensecret.yaml
 | `VAULTWARDEN_CA_FILE` | ❌ | File with the certificate authority (PEM) of your Vaultwarden. Then no other authority is trusted |
 | `VAULTWARDEN_ORGANIZATION_ID` | ✅ | ID of the organization to read (see [One collection per namespace](#one-collection-per-namespace)) |
 | `VAULTWARDEN_EMAIL` | ✅ | Login email |
-| `VAULTWARDEN_CREDENTIALS_DIR` | ❌ | Directory with the next three as files, read again for every login. The chart and the manifest use it. Without it, they are environment variables, and a change needs a restart |
+| `VAULTWARDEN_CREDENTIALS_DIR` | ❌ | Directory with the next three as files, read again for every login. The chart uses it. Without it, they are environment variables, and a change needs a restart |
 | `VAULTWARDEN_PASSWORD` | ✅ | Login password |
 | `VAULTWARDEN_CLIENT_ID` | ❌ | API key client ID (bypasses 2FA) |
 | `VAULTWARDEN_CLIENT_SECRET` | ❌ | API key client secret (bypasses 2FA) |

@@ -6,11 +6,6 @@ Bitwarden crypto.
 
 ## Installing
 
-```sh
-helm repo add vaultwarden-operator https://jordanruthe.github.io/vaultwarden-operator
-helm repo update
-```
-
 ### 1. Create the credentials Secret
 
 The operator reads Vaultwarden credentials from a pre-existing Kubernetes Secret.
@@ -34,7 +29,8 @@ are present, and the operator logs
 ### 2. Install the chart
 
 ```sh
-helm install vaultwarden-operator vaultwarden-operator/vaultwarden-operator \
+helm install vaultwarden-operator oci://ghcr.io/ezintz/charts/vaultwarden-operator \
+  --version 2.0.0 \
   --namespace vaultwarden-operator-system \
   --create-namespace \
   --set vault.organizationId=00000000-0000-0000-0000-000000000000  # yours
@@ -43,7 +39,8 @@ helm install vaultwarden-operator vaultwarden-operator/vaultwarden-operator \
 ## Upgrading
 
 ```sh
-helm upgrade vaultwarden-operator vaultwarden-operator/vaultwarden-operator \
+helm upgrade vaultwarden-operator oci://ghcr.io/ezintz/charts/vaultwarden-operator \
+  --version 2.0.0 \
   --namespace vaultwarden-operator-system
 ```
 
@@ -68,7 +65,7 @@ podAnnotations:
   prometheus.io/port: "8081"
 ```
 
-See [Monitoring](https://github.com/jordanruthe/vaultwarden-operator#monitoring) for the metrics
+See [Monitoring](https://github.com/ezintz/vaultwarden-operator#monitoring) for the metrics
 and alerts.
 
 ## Uninstalling
@@ -88,8 +85,9 @@ kubectl delete crd vaultwardensecrets.secrets.vaultwarden.io
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
 | `installCRDs` | bool | `true` | Install the VaultwardenSecret CRD |
-| `image.repository` | string | `ghcr.io/jordanruthe/vaultwarden-operator` | Container image repository |
+| `image.repository` | string | `ghcr.io/ezintz/vaultwarden-operator` | Container image repository |
 | `image.tag` | string | `""` | Image tag (defaults to chart appVersion) |
+| `image.digest` | string | `""` | Image digest; wins over the tag. A released chart has that of its image |
 | `image.pullPolicy` | string | `IfNotPresent` | Image pull policy |
 | `imagePullSecrets` | list | `[]` | Image pull secrets |
 | `replicaCount` | int | `1` | Number of replicas. Leader election is enabled so `>1` is safe for HA. |

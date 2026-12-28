@@ -1,0 +1,3 @@
+rules:
+  # It asks for "uses: $/...", which actionlint 1.7.12 rejects.
+  self-repository: {disable: true}
