@@ -115,8 +115,10 @@ says why. If it shows no status at all, check that the namespace is in `scope.na
 3. Users create `VaultwardenSecret` custom resources listing which vault items to pull and what keys to write them under.
 4. The controller writes a Kubernetes `Secret` (same name/namespace as the CR) containing the decrypted values, and re-syncs on a configurable interval.
 
-If the vault can't be read, existing Secrets stay as they are. The operator uses its encrypted copy until that is
-five minutes old; then syncs fail until it can read the vault again. See [Outages](docs/administration.md#outages).
+If Vaultwarden can't be reached or refuses the login, the operator goes on with its encrypted copy, by default until
+that is five minutes old. After that syncs fail, and existing Secrets stay as they are. When its account loses access to the
+organization, a collection or an entry, the syncs that need it fail after the next refresh, and Secrets stay too. See
+[Outages](docs/administration.md#outages).
 
 ## Which namespaces may ask
 
@@ -124,15 +126,18 @@ An administrator registers a namespace before its applications can ask for anyth
 the namespace goes into `scope.namespaces` of the chart, and the operator's account can view a collection with
 its name.
 
-- With the chart's own rights, Kubernetes enforces the list: the operator has no rights in other namespaces.
-- Whoever may create a `VaultwardenSecret` in a namespace can read its whole collection.
+- By default the list is empty. With the chart's own rights (`rbac.create`) and without
+  `scope.mode: ClusterWide`, Kubernetes enforces it: the operator can't read Secrets in any other namespace.
+- Whoever may create a `VaultwardenSecret` in a listed namespace can read its whole collection. Applications that
+  must not see each other's entries need namespaces of their own.
 - Whoever takes over the operator can read and change the Secrets in the listed namespaces, act as the service
   accounts there, and read every collection its account can view. So don't list `kube-system`, the operator's own
   namespace, or another one whose service accounts may change the whole cluster.
-- Whoever may name collections in the organization decides which namespace gets which entries.
+- Whoever may name collections in the organization decides which namespace gets which entries. The Vaultwarden
+  server tells the operator which entry is in which collection, so it has to be trusted too.
 
-Adding and removing namespaces, and what `scope.mode: ClusterWide` gives away, is in
-[Run the operator](docs/administration.md#which-namespaces-may-ask).
+`scope.mode: ClusterWide` lifts the list: the operator may then read and change every Secret in the cluster.
+[Run the operator](docs/administration.md#which-namespaces-may-ask) says how to add and remove namespaces.
 
 ## Documentation
 

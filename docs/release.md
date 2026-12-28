@@ -1,7 +1,8 @@
 # Release
 
-Set `VERSION` in the README's quick start to the new version. The headings under *Documentation* there stay: charts
-that are already published link to them.
+Set `VERSION` in the README's quick start to the new version. The headings
+*Check the download*, *Which namespaces may ask* and those under *Documentation* there stay: charts that are already
+published link to them.
 
 Pushing a signed version tag starts `.github/workflows/release.yml`:
 

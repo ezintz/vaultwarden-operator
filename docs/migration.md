@@ -41,7 +41,8 @@ resource that no longer syncs. Before you upgrade:
 - **Monitoring needs `networkPolicy.monitoring`**, or the network policy blocks it.
 - **The raw manifests in `config/` are gone**, except for the CRD. Use `helm template`.
 
-The chart has a new address. `--reset-then-reuse-values` keeps your settings; `--reuse-values` would also keep
+The chart has a new address. Set `ORGANIZATION` to the ID of your organization, and [check the download](../README.md#3-check-the-download),
+which sets `$chart`. The namespace and the credentials Secret are those of your installation. `--reset-then-reuse-values` keeps your settings; `--reuse-values` would also keep
 the original's image. Put your namespaces in place of `my-app,other-app`:
 
 ```sh

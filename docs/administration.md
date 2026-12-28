@@ -13,7 +13,7 @@ scope:
   namespaces: [my-app, other-app]   # default: none
 ```
 
-- **Kubernetes enforces the list**: with the chart's own rights (`rbac.create`), the operator has rights in these namespaces only. Somebody who takes over the
+- **Kubernetes enforces the list**: with the chart's own rights (`rbac.create`) and without `ClusterWide`, the operator can read Secrets in these namespaces only. Somebody who takes over the
   operator can read and change the Secrets there, and act as the service accounts there, but not elsewhere. They
   also get every collection the operator's account can view. Don't list a namespace whose service accounts may
   change the whole cluster, such as `kube-system`, or the operator's own.

@@ -11,7 +11,7 @@ metadata:
   name: my-app-secrets
   namespace: my-app
 spec:
-  syncInterval: "5m"        # optional, default 5m
+  syncInterval: "5m"        # optional, default 5m, at most 8760h
   data:
     - key: DATABASE_PASSWORD   # key in the output Secret
       secretName: "Prod DB"    # vault item name (full name, case-insensitive)

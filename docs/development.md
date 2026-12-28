@@ -5,7 +5,7 @@ How to build and test it, and where things are.
 ## Development
 
 [mise](https://mise.jdx.dev), active in your shell, provides the tools after `mise install`. The image
-needs Docker.
+needs Docker. Run these from the root of the repository:
 
 ```sh
 just test
