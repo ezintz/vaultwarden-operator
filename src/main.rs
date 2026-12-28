@@ -17,7 +17,6 @@ mod health;
 mod leader;
 mod metrics;
 mod migrate;
-mod policy;
 mod vault;
 
 use std::{future::Future, sync::Arc, time::Duration};
@@ -34,7 +33,6 @@ use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, EnvFilte
 use controller::{error_policy, force_sync_predicate, reconcile, Context, RetryBackoff};
 use crd::VaultwardenSecret;
 use metrics::Metrics;
-use policy::AccessPolicy;
 use vault::{initialize_vault_client, Login};
 
 /// Default vault cache refresh interval. Reconciles read the in-memory cache; this
@@ -204,6 +202,9 @@ async fn start(
     // pods don't need vault credentials or establish Vaultwarden sessions)
     // ---------------------------------------------------------------------------
     let vault_url = required_env("VAULTWARDEN_URL")?;
+    let organization = uuid::Uuid::parse_str(required_env("VAULTWARDEN_ORGANIZATION_ID")?.trim())
+        .map_err(|e| anyhow::anyhow!("invalid VAULTWARDEN_ORGANIZATION_ID: {e}"))?
+        .to_string();
     let vault_email = required_env("VAULTWARDEN_EMAIL")?;
     let vault_password = required_env("VAULTWARDEN_PASSWORD")?;
     let client_id = optional_env("VAULTWARDEN_CLIENT_ID");
@@ -241,15 +242,6 @@ async fn start(
 
     metrics.set_leader(cache_refresh_interval);
 
-    // A broken policy must stop the operator: ignoring it would allow everything.
-    let access_policy = AccessPolicy::parse(optional_env("VAULT_ACCESS_POLICY").as_deref())
-        .map_err(|e| anyhow::anyhow!("invalid VAULT_ACCESS_POLICY: {e}"))?;
-    if access_policy.is_configured() {
-        info!("vault access policy configured; unlisted namespaces are denied");
-    } else {
-        info!("no vault access policy; every namespace can read the whole account");
-    }
-
     // Without the v1 CRD the controller would wait forever while looking healthy. Exiting
     // makes the problem visible, and the restart picks up a CRD applied in the meantime.
     Api::<VaultwardenSecret>::all(kube_client.clone())
@@ -267,6 +259,7 @@ async fn start(
     // ---------------------------------------------------------------------------
     let vault_client = initialize_vault_client(
         &vault_url,
+        &organization,
         Login {
             email: vault_email,
             password: vault_password,
@@ -297,7 +290,6 @@ async fn start(
         ctx: Context {
             client: kube_client.clone(),
             vault: vault_client,
-            policy: access_policy,
             metrics,
             retries: RetryBackoff::default(),
         },

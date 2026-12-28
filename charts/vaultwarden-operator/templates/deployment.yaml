@@ -39,6 +39,8 @@ spec:
                 secretKeyRef:
                   name: {{ .Values.credentials.existingSecret }}
                   key: VAULTWARDEN_URL
+            - name: VAULTWARDEN_ORGANIZATION_ID
+              value: {{ required "vault.organizationId is required: the ID of the Vaultwarden organization that has a collection for each namespace" .Values.vault.organizationId | quote }}
             - name: VAULTWARDEN_EMAIL
               valueFrom:
                 secretKeyRef:
@@ -75,10 +77,6 @@ spec:
             {{- with .Values.vault.minRefreshInterval }}
             - name: VAULT_CACHE_MIN_REFRESH_INTERVAL
               value: {{ . | quote }}
-            {{- end }}
-            {{- with .Values.vault.accessPolicy }}
-            - name: VAULT_ACCESS_POLICY
-              value: {{ toJson . | quote }}
             {{- end }}
             {{- with .Values.extraEnv }}
             {{- toYaml . | nindent 12 }}

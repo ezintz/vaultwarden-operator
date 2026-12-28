@@ -7,17 +7,13 @@
 //!
 //! Unlike the Go version, names match exactly and every value has one explicit source.
 
-use std::collections::HashMap;
-
 use reqwest::Client as HttpClient;
 use serde::{Deserialize, Deserializer};
 use thiserror::Error;
-use tracing::{debug, warn};
+use tracing::warn;
 
 use super::cose::{decrypt_blob, is_blob, BlobTypeData};
-use super::crypto::{
-    decrypt_cipher_key, decrypt_org_key, decrypt_private_key, decrypt_str, CryptoError, VaultKey,
-};
+use super::crypto::{decrypt_cipher_key, decrypt_str, CryptoError, VaultKey};
 use crate::crd::SecretField;
 
 #[derive(Debug, Error)]
@@ -28,10 +24,12 @@ pub enum SyncError {
     Server { status: u16, body: String },
     #[error("crypto error: {0}")]
     Crypto(#[from] CryptoError),
-    #[error("secret {0:?} not found in vault")]
-    NotFound(String),
     #[error("unauthorized (401); caller should refresh and retry")]
     Unauthorized,
+    #[error("the operator's account is not a member of the configured organization")]
+    NotAMember,
+    #[error("the server lists the configured organization more than once")]
+    AmbiguousMembership,
 }
 
 // ---------------------------------------------------------------------------
@@ -52,9 +50,10 @@ where
 /// Deserialize the cipher list one cipher at a time, so a single cipher with a shape we
 /// don't understand is skipped (with a warning) instead of failing the entire sync and,
 /// at startup, crash-looping the operator.
-fn lenient_ciphers<'de, D>(d: D) -> Result<Vec<SyncCipher>, D::Error>
+fn lenient_list<'de, D, T>(d: D) -> Result<Vec<T>, D::Error>
 where
     D: Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
 {
     let raw: Vec<serde_json::Value> = null_as_default(d)?;
     let mut out = Vec::with_capacity(raw.len());
@@ -64,9 +63,9 @@ where
             .and_then(|v| v.as_str())
             .unwrap_or("<unknown>")
             .to_owned();
-        match serde_json::from_value::<SyncCipher>(value) {
-            Ok(c) => out.push(c),
-            Err(e) => warn!(cipher_id = %id, err = %e, "failed to parse cipher; skipping"),
+        match serde_json::from_value::<T>(value) {
+            Ok(one) => out.push(one),
+            Err(e) => warn!(%id, err = %e, "cannot parse part of the vault; leaving it out"),
         }
     }
     Ok(out)
@@ -76,8 +75,18 @@ where
 #[derive(Debug, Deserialize)]
 pub struct SyncResponse {
     pub profile: SyncProfile,
-    #[serde(default, deserialize_with = "lenient_ciphers")]
+    #[serde(default, deserialize_with = "lenient_list")]
+    pub collections: Vec<SyncCollection>,
+    #[serde(default, deserialize_with = "lenient_list")]
     pub ciphers: Vec<SyncCipher>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SyncCollection {
+    pub id: String,
+    #[serde(rename = "organizationId")]
+    pub organization_id: String,
+    pub name: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -94,7 +103,8 @@ pub struct SyncProfile {
 #[derive(Debug, Deserialize)]
 pub struct SyncOrganization {
     pub id: String,
-    pub name: String,
+    /// Absent while the membership is not confirmed yet.
+    #[serde(default, deserialize_with = "null_as_default")]
     pub key: String,
 }
 
@@ -111,6 +121,12 @@ pub struct SyncCipher {
     pub cipher_type: u8,
     #[serde(rename = "organizationId")]
     pub organization_id: Option<String>,
+    #[serde(
+        rename = "collectionIds",
+        default,
+        deserialize_with = "null_as_default"
+    )]
+    pub collection_ids: Vec<String>,
     /// `None` for blob-encrypted items, whose name is in `data`.
     #[serde(default)]
     pub name: Option<String>,
@@ -129,6 +145,8 @@ pub struct SyncCipher {
     /// Set while the item is in the trash; `/api/sync` still returns such items.
     #[serde(rename = "deletedDate", default)]
     pub deleted_date: Option<String>,
+    #[serde(rename = "archivedDate", default)]
+    pub archived_date: Option<String>,
     #[serde(default, deserialize_with = "null_as_default")]
     pub fields: Vec<SyncField>,
 }
@@ -204,61 +222,27 @@ pub enum SecretSource {
     Custom(String),
 }
 
-/// A decrypted vault snapshot: items plus an organization-name index.
-#[derive(Debug, Clone, Default)]
-pub struct VaultCache {
-    pub items: Vec<DecryptedItem>,
-    /// Lowercased organization name -> org ids. More than one id means the
-    /// name is ambiguous. Includes orgs whose key failed to decrypt (their
-    /// items are absent, so scoped lookups report "not found in vault").
-    pub orgs_by_name: HashMap<String, Vec<String>>,
-}
-
-/// Counts of ciphers dropped while decrypting a sync response, for diagnostics.
-///
-/// Neither case is visible to a scoped or unscoped lookup — the org still resolves
-/// by name (`VaultCache::orgs_by_name`), it just has no items — so a caller logs
-/// this alongside the decrypted item count to distinguish "cache is broken" from
-/// "the name is simply wrong".
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct DecryptSkips {
-    /// Ciphers skipped because their organization's key was missing or failed to decrypt.
-    pub no_org_key: usize,
-    /// Ciphers skipped because the cipher itself failed to decrypt (e.g. bad name field).
-    pub decrypt_failed: usize,
-}
-
-impl DecryptSkips {
-    pub fn total(&self) -> usize {
-        self.no_org_key + self.decrypt_failed
-    }
-}
-
-/// Errors from a vault-scoped item lookup.
 #[derive(Debug, Error)]
 pub enum LookupError {
-    #[error("vault (organization) {0:?} not found")]
-    VaultNotFound(String),
-    #[error("vault name {0:?} matches multiple organizations; use a unique name")]
-    VaultAmbiguous(String),
-    #[error("secret {name:?} not found in vault {vault:?} ({searched} items searched)")]
-    NotFoundInVault {
-        name: String,
-        vault: String,
-        searched: usize,
-    },
-    #[error("secret {name:?} not found in vault cache ({searched} items searched)")]
-    NotFound { name: String, searched: usize },
+    #[error(
+        "no collection is named like the namespace {0:?}, or the operator's account cannot see it"
+    )]
+    CollectionNotFound(String),
+    #[error(
+        "more than one collection is named {0:?}; the name must be unique in the organization"
+    )]
+    CollectionAmbiguous(String),
+    #[error("secret {name:?} not found in collection {collection:?}")]
+    NotFound { name: String, collection: String },
+    #[error("secret {0:?} cannot be decrypted")]
+    Unreadable(String),
     #[error(
         "secret {0:?} has no password, notes, or default custom field; set field or customField"
     )]
     NoValue(String),
     #[error("secret {name:?} has no {field} set")]
     FieldEmpty { name: String, field: SecretField },
-    #[error(
-        "{count} items are named {name:?}; rename them, or set vault if they are in \
-         different organizations"
-    )]
+    #[error("{count} items in the collection are named {name:?}; rename them")]
     ItemAmbiguous { name: String, count: usize },
     #[error("secret {name:?} has no custom field {field:?} (names are case-sensitive)")]
     CustomFieldNotFound { name: String, field: String },
@@ -282,7 +266,7 @@ impl LookupError {
     pub fn is_stale_miss(&self) -> bool {
         !matches!(
             self,
-            LookupError::VaultAmbiguous(_)
+            LookupError::CollectionAmbiguous(_)
                 | LookupError::ItemAmbiguous { .. }
                 | LookupError::CustomFieldAmbiguous { .. }
                 | LookupError::CustomFieldLinked { .. }
@@ -320,96 +304,6 @@ pub async fn fetch_sync(
     }
 
     Ok(resp.json::<SyncResponse>().await?)
-}
-
-/// Build the case-insensitive organization-name index for a vault cache.
-pub fn index_orgs(orgs: &[SyncOrganization]) -> HashMap<String, Vec<String>> {
-    let mut by_name: HashMap<String, Vec<String>> = HashMap::new();
-    for org in orgs {
-        by_name
-            .entry(org.name.to_lowercase())
-            .or_default()
-            .push(org.id.clone());
-    }
-    by_name
-}
-
-/// Decrypt all ciphers in a sync response using the user's symmetric key
-/// and any organisation keys derived from the user's RSA private key.
-///
-/// Returns the cache alongside counts of ciphers that were silently dropped, so
-/// callers can log a summary instead of leaving misses undiagnosable.
-pub fn decrypt_vault(sync: &SyncResponse, sym_key: &VaultKey) -> (VaultCache, DecryptSkips) {
-    // Decrypt org keys if we have a private key.
-    let mut org_keys: HashMap<String, VaultKey> = HashMap::new();
-    if !sync.profile.organizations.is_empty() && !sync.profile.private_key.is_empty() {
-        match decrypt_private_key(&sync.profile.private_key, sym_key) {
-            Ok(private_key) => {
-                for org in &sync.profile.organizations {
-                    match decrypt_org_key(&org.key, &private_key) {
-                        Ok(ok) => {
-                            debug!(org_id = %org.id, "decrypted org key");
-                            org_keys.insert(org.id.clone(), ok);
-                        }
-                        Err(e) => warn!(org_id = %org.id, err = %e, "failed to decrypt org key"),
-                    }
-                }
-                debug!(count = org_keys.len(), "decrypted org keys");
-            }
-            Err(e) => {
-                warn!(err = %e, "failed to decrypt RSA private key; org items will be skipped")
-            }
-        }
-    }
-
-    let mut items = Vec::with_capacity(sync.ciphers.len());
-    let mut skips = DecryptSkips::default();
-    for cipher in &sync.ciphers {
-        // Trashed items must neither be synced nor make a live item's name ambiguous.
-        if cipher.deleted_date.is_some() {
-            continue;
-        }
-
-        let key = if let Some(org_id) = &cipher.organization_id {
-            if org_id.is_empty() {
-                sym_key
-            } else if let Some(k) = org_keys.get(org_id.as_str()) {
-                k
-            } else {
-                debug!(cipher_id = %cipher.id, org_id = %org_id, "no org key; skipping cipher");
-                skips.no_org_key += 1;
-                continue;
-            }
-        } else {
-            sym_key
-        };
-
-        match decrypt_cipher(cipher, key) {
-            Ok(item) => items.push(item),
-            Err(e) => {
-                warn!(cipher_id = %cipher.id, err = %e, "failed to decrypt cipher; skipping");
-                skips.decrypt_failed += 1;
-            }
-        }
-    }
-
-    if skips.total() > 0 {
-        warn!(
-            no_org_key = skips.no_org_key,
-            decrypt_failed = skips.decrypt_failed,
-            decrypted = items.len(),
-            total_ciphers = sync.ciphers.len(),
-            "some ciphers were dropped while decrypting the vault; \
-             affected organizations' items will report as \"not found\""
-        );
-    }
-    debug!(count = items.len(), "decrypted vault items");
-
-    let cache = VaultCache {
-        items,
-        orgs_by_name: index_orgs(&sync.profile.organizations),
-    };
-    (cache, skips)
 }
 
 /// Decrypt an item that is one encrypted document instead of separate encrypted fields.
@@ -456,28 +350,45 @@ fn decrypt_blob_cipher(
     })
 }
 
+/// The key of an item that has its own, unwrapped with the user or organization key.
+fn own_key(cipher: &SyncCipher, key: &VaultKey) -> Result<Option<VaultKey>, CryptoError> {
+    cipher
+        .key
+        .as_deref()
+        .filter(|k| !k.is_empty())
+        .map(|wrapped| decrypt_cipher_key(wrapped, key))
+        .transpose()
+}
+
+fn plain_name(cipher: &SyncCipher, key: &VaultKey) -> Result<String, CryptoError> {
+    let name = cipher
+        .name
+        .as_deref()
+        .ok_or_else(|| CryptoError::Blob("item has neither a name nor encrypted data".into()))?;
+    decrypt_str(name, key)
+}
+
+/// Decrypt only the name, where the item's format allows it. An item that is one encrypted
+/// document has to be decrypted as a whole.
+pub fn decrypt_name(cipher: &SyncCipher, key: &VaultKey) -> Result<String, CryptoError> {
+    let own = own_key(cipher, key)?;
+    let key = own.as_ref().unwrap_or(key);
+    match cipher.data.as_str().filter(|d| is_blob(d)) {
+        Some(data) => Ok(decrypt_blob(data, key)?.name),
+        None => plain_name(cipher, key),
+    }
+}
+
 /// Decrypt a single cipher into a `DecryptedItem`.
 pub fn decrypt_cipher(cipher: &SyncCipher, key: &VaultKey) -> Result<DecryptedItem, CryptoError> {
-    // Items with a per-item key: unwrap it with the user/org key, then use it for
-    // every field of this cipher.
-    let item_key;
-    let key = match cipher.key.as_deref().filter(|k| !k.is_empty()) {
-        Some(wrapped) => {
-            item_key = decrypt_cipher_key(wrapped, key)?;
-            &item_key
-        }
-        None => key,
-    };
+    let own = own_key(cipher, key)?;
+    let key = own.as_ref().unwrap_or(key);
 
     if let Some(data) = cipher.data.as_str().filter(|d| is_blob(d)) {
         return decrypt_blob_cipher(cipher, data, key);
     }
 
-    let name = cipher
-        .name
-        .as_deref()
-        .ok_or_else(|| CryptoError::Blob("item has neither a name nor encrypted data".into()))?;
-    let name = decrypt_str(name, key)?;
+    let name = plain_name(cipher, key)?;
     let notes = match &cipher.notes {
         Some(n) => decrypt_str(n, key).unwrap_or_default(),
         None => String::new(),
@@ -541,83 +452,36 @@ pub fn decrypt_cipher(cipher: &SyncCipher, key: &VaultKey) -> Result<DecryptedIt
     })
 }
 
-/// Search `items` for `name` (full name, case-insensitive), optionally restricted to
-/// one organization. Several matches are an error rather than an arbitrary pick.
-///
-/// With `org_id = None`, items from the personal vault and all organizations
-/// match. With `org_id = Some(..)`, only items owned by that organization match.
-pub fn find_item<'a>(
-    items: &'a [DecryptedItem],
-    name: &str,
-    org_id: Option<&str>,
-) -> Result<Option<&'a DecryptedItem>, LookupError> {
-    let key = name.to_lowercase();
-    let matches: Vec<&DecryptedItem> = items
-        .iter()
-        .filter(|item| org_id.is_none_or(|id| item.organization_id.as_deref() == Some(id)))
-        .filter(|item| item.name.to_lowercase() == key)
-        .collect();
-
-    if matches.len() > 1 {
-        return Err(LookupError::ItemAmbiguous {
-            name: name.to_string(),
-            count: matches.len(),
-        });
-    }
-    Ok(matches.first().copied())
-}
-
-/// Look up `name` in the cache, scoped to `vault` (an organization name,
-/// case-insensitive) when given.
-///
-/// A scoped lookup never falls back to other vaults or the personal vault:
-/// a miss inside the named organization is an error. Note that an
-/// organization whose key failed to decrypt still resolves by name; its
-/// items are simply absent, so lookups report `NotFoundInVault`.
-pub fn lookup_item<'a>(
-    cache: &'a VaultCache,
-    name: &str,
-    vault: Option<&str>,
-) -> Result<&'a DecryptedItem, LookupError> {
-    match vault {
-        Some(v) => {
-            let org_ids = cache
-                .orgs_by_name
-                .get(&v.to_lowercase())
-                .ok_or_else(|| LookupError::VaultNotFound(v.to_string()))?;
-            if org_ids.len() > 1 {
-                return Err(LookupError::VaultAmbiguous(v.to_string()));
-            }
-            find_item(&cache.items, name, Some(&org_ids[0]))?.ok_or_else(|| {
-                LookupError::NotFoundInVault {
-                    name: name.to_string(),
-                    vault: v.to_string(),
-                    searched: cache.items.len(),
-                }
-            })
-        }
-        None => find_item(&cache.items, name, None)?.ok_or_else(|| LookupError::NotFound {
-            name: name.to_string(),
-            searched: cache.items.len(),
-        }),
-    }
-}
-
 /// The value of an item when the CR doesn't select one. First non-empty of:
 /// 1. `login.password`
 /// 2. Custom field named `value`, `secret`, `api_key`, `apikey`, or `token`
 /// 3. `notes`
 ///
-/// Other custom fields are only read through `customField`.
-fn default_value(item: &DecryptedItem) -> Option<&str> {
-    let well_known = ["value", "secret", "api_key", "apikey", "token"]
-        .into_iter()
-        .flat_map(|name| item.fields.iter().filter(move |f| f.name == name));
-
-    std::iter::once(item.password.as_str())
-        .chain(well_known.map(|f| f.value.as_str()))
-        .chain(std::iter::once(item.notes.as_str()))
-        .find(|v| !v.is_empty())
+/// Other custom fields are only read through `customField`. A name that several fields have
+/// is an error, as it is there.
+fn default_value(item: &DecryptedItem) -> Result<&str, LookupError> {
+    if !item.password.is_empty() {
+        return Ok(&item.password);
+    }
+    for name in ["value", "secret", "api_key", "apikey", "token"] {
+        let mut values = item
+            .fields
+            .iter()
+            .filter(|f| f.name == name && !f.value.is_empty());
+        if let Some(first) = values.next() {
+            if values.next().is_some() {
+                return Err(LookupError::CustomFieldAmbiguous {
+                    name: item.name.clone(),
+                    field: name.to_string(),
+                });
+            }
+            return Ok(&first.value);
+        }
+    }
+    if item.notes.is_empty() {
+        return Err(LookupError::NoValue(item.name.clone()));
+    }
+    Ok(&item.notes)
 }
 
 /// Read the requested value from a decrypted item.
@@ -629,9 +493,7 @@ pub fn extract_value<'a>(
     source: &SecretSource,
 ) -> Result<&'a str, LookupError> {
     match source {
-        SecretSource::Default => {
-            default_value(item).ok_or_else(|| LookupError::NoValue(item.name.clone()))
-        }
+        SecretSource::Default => default_value(item),
         SecretSource::Field(field) => {
             let value = match field {
                 SecretField::Username => &item.username,
@@ -673,7 +535,7 @@ pub fn extract_value<'a>(
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     #[test]
     fn sync_response_tolerates_nulls_and_bad_ciphers() {
         let json = r#"{
@@ -705,7 +567,7 @@ mod tests {
     type Aes256CbcEnc = cbc::Encryptor<Aes256>;
     type HmacSha256 = Hmac<Sha256>;
 
-    fn encrypt_type2(
+    pub fn encrypt_type2(
         enc_key: &[u8; 32],
         mac_key: &[u8; 32],
         iv: &[u8; 16],
@@ -743,7 +605,7 @@ mod tests {
         (sym.into(), enc_key, mac_key)
     }
 
-    fn make_org_key() -> (VaultKey, [u8; 32], [u8; 32]) {
+    pub fn make_org_key() -> (VaultKey, [u8; 32], [u8; 32]) {
         let enc_key: [u8; 32] = std::array::from_fn(|i| (i + 100) as u8);
         let mac_key: [u8; 32] = std::array::from_fn(|i| (i + 132) as u8);
         let sym = SymmetricKey {
@@ -766,6 +628,7 @@ mod tests {
             id: "cipher-1".to_string(),
             cipher_type: CIPHER_TYPE_LOGIN,
             organization_id: Some(org_id),
+            collection_ids: vec![],
             name: Some(enc_name),
             key: None,
             data: serde_json::Value::Null,
@@ -773,6 +636,7 @@ mod tests {
             login: None,
             card: None,
             deleted_date: None,
+            archived_date: None,
             fields: vec![],
         };
 
@@ -797,6 +661,7 @@ mod tests {
             id: "cipher-itemkey".to_string(),
             cipher_type: CIPHER_TYPE_LOGIN,
             organization_id: None,
+            collection_ids: vec![],
             name: Some(encrypt_type2(
                 &item_enc,
                 &item_mac,
@@ -814,6 +679,7 @@ mod tests {
             login: None,
             card: None,
             deleted_date: None,
+            archived_date: None,
             fields: vec![],
         };
 
@@ -838,6 +704,7 @@ mod tests {
             id: "empty-org-1".to_string(),
             cipher_type: CIPHER_TYPE_SECURE_NOTE,
             organization_id: Some(String::new()),
+            collection_ids: vec![],
             name: Some(encrypt_type2(&enc_key, &mac_key, &iv, b"X")),
             key: None,
             data: serde_json::Value::Null,
@@ -845,6 +712,7 @@ mod tests {
             login: None,
             card: None,
             deleted_date: None,
+            archived_date: None,
             fields: vec![],
         };
 
@@ -863,6 +731,7 @@ mod tests {
             id: "personal-1".to_string(),
             cipher_type: CIPHER_TYPE_SECURE_NOTE,
             organization_id: None,
+            collection_ids: vec![],
             name: Some(enc_name),
             key: None,
             data: serde_json::Value::Null,
@@ -870,6 +739,7 @@ mod tests {
             login: None,
             card: None,
             deleted_date: None,
+            archived_date: None,
             fields: vec![],
         };
 
@@ -892,250 +762,20 @@ mod tests {
         }
     }
 
-    fn find<'a>(
-        items: &'a [DecryptedItem],
-        name: &str,
-        org_id: Option<&str>,
-    ) -> Option<&'a DecryptedItem> {
-        find_item(items, name, org_id).expect("unambiguous")
-    }
-
-    #[test]
-    fn test_find_item_exact_case_insensitive() {
-        let items = vec![make_item("MySecret", None), make_item("OtherSecret", None)];
-        assert_eq!(find(&items, "mysecret", None).unwrap().name, "MySecret");
-    }
-
-    #[test]
-    fn test_find_item_does_not_match_partial_names() {
-        let items = vec![make_item("rustfs-k8up-access-key", None)];
-        assert!(find(&items, "rustfs-k8up", None).is_none());
-    }
-
-    #[test]
-    fn test_find_item_not_found() {
-        assert!(find(&[], "missing", None).is_none());
-    }
-
-    #[test]
-    fn test_find_item_org_filter_selects_right_copy() {
-        let items = vec![
-            make_item("shared-name", Some("org-a")),
-            make_item("shared-name", Some("org-b")),
-            make_item("shared-name", None),
-        ];
-
-        let found = find(&items, "shared-name", Some("org-b")).unwrap();
-        assert_eq!(found.password, "pw-shared-name-org-b");
-    }
-
-    #[test]
-    fn test_find_item_ambiguous() {
-        let items = vec![
-            make_item("shared-name", Some("org-a")),
-            make_item("Shared-Name", None),
-            make_item("twice", Some("org-a")),
-            make_item("twice", Some("org-a")),
-        ];
-
-        let err = find_item(&items, "shared-name", None).unwrap_err();
-        assert!(
-            matches!(err, LookupError::ItemAmbiguous { count: 2, .. }),
-            "{err}"
-        );
-        assert!(find_item(&items, "twice", Some("org-a")).is_err());
-    }
-
-    #[test]
-    fn test_find_item_org_filter_excludes_personal() {
-        let items = vec![make_item("only-personal", None)];
-        assert!(find(&items, "only-personal", Some("org-a")).is_none());
-    }
-
-    #[test]
-    fn test_find_item_no_filter_matches_org_items() {
-        let items = vec![make_item("org-item", Some("org-a"))];
-        assert!(find(&items, "org-item", None).is_some());
-    }
-
-    fn org(id: &str, name: &str) -> SyncOrganization {
-        SyncOrganization {
-            id: id.into(),
-            name: name.into(),
-            key: String::new(),
-        }
-    }
-
-    #[test]
-    fn test_index_orgs_case_insensitive() {
-        let index = index_orgs(&[org("org-1", "Kubernetes - Apollo")]);
-        assert_eq!(
-            index.get("kubernetes - apollo"),
-            Some(&vec!["org-1".to_string()])
-        );
-    }
-
-    #[test]
-    fn test_index_orgs_duplicate_names() {
-        let index = index_orgs(&[org("org-1", "Shared"), org("org-2", "shared")]);
-        assert_eq!(index.get("shared").map(Vec::len), Some(2));
-    }
-
-    fn make_cache() -> VaultCache {
-        VaultCache {
-            items: vec![
-                make_item("shared-name", Some("org-a")),
-                make_item("shared-name", None),
-                make_item("only-in-b", Some("org-b")),
-            ],
-            orgs_by_name: index_orgs(&[
-                org("org-a", "Kubernetes - Apollo"),
-                org("org-b", "Kubernetes - Common"),
-                org("dup-1", "Duplicated"),
-                org("dup-2", "Duplicated"),
-            ]),
-        }
-    }
-
-    #[test]
-    fn test_lookup_item_scoped_success() {
-        let cache = make_cache();
-        let item = lookup_item(&cache, "shared-name", Some("kubernetes - apollo")).unwrap();
-        assert_eq!(item.password, "pw-shared-name-org-a");
-    }
-
-    #[test]
-    fn test_lookup_item_unscoped_success() {
-        let cache = make_cache();
-        assert!(lookup_item(&cache, "only-in-b", None).is_ok());
-    }
-
-    #[test]
-    fn test_lookup_item_vault_not_found() {
-        let cache = make_cache();
-        let err = lookup_item(&cache, "shared-name", Some("no-such-org")).unwrap_err();
-        assert!(matches!(err, LookupError::VaultNotFound(_)), "{err}");
-    }
-
-    #[test]
-    fn test_lookup_item_vault_ambiguous() {
-        let cache = make_cache();
-        let err = lookup_item(&cache, "shared-name", Some("Duplicated")).unwrap_err();
-        assert!(matches!(err, LookupError::VaultAmbiguous(_)), "{err}");
-    }
-
-    #[test]
-    fn test_lookup_item_no_fallback_across_vaults() {
-        // "only-in-b" exists in org-b; a lookup scoped to org-a must fail
-        // rather than fall back to another vault that has the name.
-        let cache = make_cache();
-        let err = lookup_item(&cache, "only-in-b", Some("Kubernetes - Apollo")).unwrap_err();
-        assert!(matches!(err, LookupError::NotFoundInVault { .. }), "{err}");
-    }
-
-    #[test]
-    fn test_lookup_item_unscoped_not_found() {
-        let cache = make_cache();
-        let err = lookup_item(&cache, "missing", None).unwrap_err();
-        assert!(matches!(err, LookupError::NotFound { .. }), "{err}");
-    }
-
     #[test]
     fn test_is_stale_miss_classification() {
         assert!(LookupError::NotFound {
             name: "x".into(),
-            searched: 0
+            collection: "c".into()
         }
         .is_stale_miss());
-        assert!(LookupError::NotFoundInVault {
-            name: "x".into(),
-            vault: "v".into(),
-            searched: 0
-        }
-        .is_stale_miss());
-        assert!(LookupError::VaultNotFound("v".into()).is_stale_miss());
+        assert!(LookupError::CollectionNotFound("c".into()).is_stale_miss());
         assert!(LookupError::FieldEmpty {
             name: "x".into(),
             field: SecretField::Username
         }
         .is_stale_miss());
-        assert!(!LookupError::VaultAmbiguous("v".into()).is_stale_miss());
-    }
-
-    #[test]
-    fn test_decrypt_vault_counts_missing_org_key_skips() {
-        let (personal_key, _, _) = make_key();
-        let iv = [7u8; 16];
-        let org_id = "org-missing-key".to_string();
-
-        let enc_name = encrypt_type2(&[9u8; 32], &[9u8; 32], &iv, b"ORPHANED");
-        let cipher = SyncCipher {
-            id: "cipher-orphan".to_string(),
-            cipher_type: CIPHER_TYPE_LOGIN,
-            organization_id: Some(org_id.clone()),
-            name: Some(enc_name),
-            key: None,
-            data: serde_json::Value::Null,
-            notes: None,
-            login: None,
-            card: None,
-            deleted_date: None,
-            fields: vec![],
-        };
-
-        let sync = SyncResponse {
-            profile: SyncProfile {
-                id: "u1".into(),
-                email: "u@example.com".into(),
-                key: String::new(),
-                private_key: String::new(),
-                organizations: vec![org(&org_id, "Orphaned Org")],
-            },
-            ciphers: vec![cipher],
-        };
-
-        let (cache, skips) = decrypt_vault(&sync, &personal_key);
-        assert_eq!(skips.no_org_key, 1);
-        assert_eq!(skips.decrypt_failed, 0);
-        assert_eq!(skips.total(), 1);
-        assert!(cache.items.is_empty());
-        // The org still resolves by name even though its items were dropped.
-        assert!(cache.orgs_by_name.contains_key("orphaned org"));
-    }
-
-    #[test]
-    fn test_decrypt_vault_skips_trashed_items() {
-        let (key, enc_key, mac_key) = make_key();
-        let cipher = |id: &str, deleted_date: Option<&str>| SyncCipher {
-            id: id.into(),
-            cipher_type: CIPHER_TYPE_LOGIN,
-            organization_id: None,
-            name: Some(encrypt_type2(&enc_key, &mac_key, &[1u8; 16], b"rotated")),
-            key: None,
-            data: serde_json::Value::Null,
-            notes: None,
-            login: None,
-            card: None,
-            deleted_date: deleted_date.map(str::to_string),
-            fields: vec![],
-        };
-        let sync = SyncResponse {
-            profile: SyncProfile {
-                id: "u1".into(),
-                email: "u@example.com".into(),
-                key: String::new(),
-                private_key: String::new(),
-                organizations: vec![],
-            },
-            ciphers: vec![
-                cipher("trashed", Some("2026-12-01T00:00:00.000000Z")),
-                cipher("live", None),
-            ],
-        };
-
-        let (cache, skips) = decrypt_vault(&sync, &key);
-        assert_eq!(skips.total(), 0);
-        assert_eq!(lookup_item(&cache, "rotated", None).unwrap().id, "live");
+        assert!(!LookupError::CollectionAmbiguous("c".into()).is_stale_miss());
     }
 
     #[test]
@@ -1214,6 +854,13 @@ mod tests {
         assert_eq!(get(&item).unwrap(), "pw");
         item.password.clear();
         assert_eq!(get(&item).unwrap(), "val");
+        item.fields.push(custom("value", "other", 0));
+        let err = get(&item).unwrap_err();
+        assert!(
+            matches!(err, LookupError::CustomFieldAmbiguous { .. }),
+            "{err}"
+        );
+        item.fields.pop();
         item.fields.pop();
         assert_eq!(get(&item).unwrap(), "tok");
         item.fields.pop();
@@ -1347,8 +994,13 @@ mod tests {
     /// web vault of Vaultwarden 1.38.0, items added with the Bitwarden CLI 2026.11.2. It only
     /// ever existed on a throwaway server.
     #[test]
-    fn test_decrypt_vault_of_a_real_v2_account() {
-        use crate::vault::crypto::{decrypt_symmetric_key, make_master_key, KDF_PBKDF2};
+    fn test_decrypt_items_of_a_real_v2_account() {
+        use crate::vault::collections::Snapshot;
+        use crate::vault::crypto::{
+            decrypt_org_key, decrypt_private_key, decrypt_symmetric_key, make_master_key,
+            KDF_PBKDF2,
+        };
+        use crate::vault::SecretRequest;
 
         let sync: SyncResponse =
             serde_json::from_str(include_str!("testdata/v2-account.json")).unwrap();
@@ -1364,11 +1016,17 @@ mod tests {
         let user_key = decrypt_symmetric_key(&sync.profile.key, &master_key).unwrap();
         assert!(matches!(user_key, VaultKey::Aead(_)));
 
-        let (cache, skips) = decrypt_vault(&sync, &user_key);
-        assert_eq!(skips.total(), 0);
-        assert_eq!(cache.items.len(), 4);
+        let read = |cipher: &SyncCipher| decrypt_cipher(cipher, &user_key).unwrap();
+        let personal: Vec<DecryptedItem> = sync
+            .ciphers
+            .iter()
+            .filter(|c| c.organization_id.is_none())
+            .map(read)
+            .collect();
+        assert_eq!(personal.len(), 3);
+        let named = |name: &str| personal.iter().find(|i| i.name == name).unwrap();
 
-        let login = lookup_item(&cache, "db-login", None).unwrap();
+        let login = named("db-login");
         assert_eq!(login.username, "app");
         assert_eq!(login.password, "p@ss-1");
         assert_eq!(login.notes, "some notes ü");
@@ -1379,13 +1037,46 @@ mod tests {
             extract_value(login, &SecretSource::Custom("linked".into())),
             Err(LookupError::CustomFieldLinked { .. })
         ));
+        assert_eq!(named("a-note").notes, "note body");
+        named("a-card");
 
-        let note = lookup_item(&cache, "a-note", None).unwrap();
-        assert_eq!(note.notes, "note body");
-        assert!(lookup_item(&cache, "a-card", None).is_ok());
-
-        let org_login = lookup_item(&cache, "org-login", Some("kubernetes secrets")).unwrap();
-        assert_eq!(org_login.username, "orguser");
-        assert_eq!(org_login.password, "org-pass");
+        // The recording has no collections, so put its organization's item into one.
+        let organization = sync.profile.organizations[0].id.clone();
+        let private_key = decrypt_private_key(&sync.profile.private_key, &user_key).unwrap();
+        let VaultKey::CbcHmac(org_key) =
+            decrypt_org_key(&sync.profile.organizations[0].key, &private_key).unwrap()
+        else {
+            panic!("organizations keep the older encryption");
+        };
+        let mut sync = sync;
+        sync.collections.push(SyncCollection {
+            id: "c".into(),
+            organization_id: organization.clone(),
+            name: encrypt_type2(
+                org_key.enc_key.as_slice().try_into().unwrap(),
+                org_key.mac_key.as_slice().try_into().unwrap(),
+                &[1; 16],
+                b"my-app",
+            ),
+        });
+        for cipher in &mut sync.ciphers {
+            cipher.collection_ids.push("c".into());
+        }
+        let all = Snapshot::new(sync, &user_key, &organization).unwrap();
+        let request = |name: &str, field| SecretRequest {
+            name: name.into(),
+            source: SecretSource::Field(field),
+        };
+        let wanted = [
+            request("org-login", SecretField::Username),
+            request("org-login", SecretField::Password),
+        ];
+        assert_eq!(
+            all.read("my-app", &wanted).unwrap(),
+            ["orguser", "org-pass"]
+        );
+        assert!(all
+            .read("my-app", &[request("db-login", SecretField::Password)])
+            .is_err());
     }
 }

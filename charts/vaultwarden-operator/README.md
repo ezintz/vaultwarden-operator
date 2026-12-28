@@ -36,7 +36,8 @@ automatically (as optional keys), and the operator logs
 ```sh
 helm install vaultwarden-operator vaultwarden-operator/vaultwarden-operator \
   --namespace vaultwarden-operator-system \
-  --create-namespace
+  --create-namespace \
+  --set vault.organizationId=00000000-0000-0000-0000-000000000000  # yours
 ```
 
 ## Upgrading
@@ -99,9 +100,9 @@ kubectl delete crd vaultwardensecrets.secrets.vaultwarden.io
 | `serviceAccount.annotations` | object | `{}` | ServiceAccount annotations |
 | `rbac.create` | bool | `true` | Create ClusterRole and ClusterRoleBinding |
 | `credentials.existingSecret` | string | `vaultwarden-operator-credentials` | Name of the pre-existing credentials Secret |
+| `vault.organizationId` | string | `""` | **Required.** ID of the Vaultwarden organization to read. A namespace gets only the collection that has its name |
 | `vault.cacheRefreshInterval` | string | `""` | Background vault re-sync interval (operator default `5m`) |
 | `vault.minRefreshInterval` | string | `""` | Cooldown between on-demand re-syncs (operator default `30s`) |
-| `vault.accessPolicy` | object | `{}` | Map of namespace to the organizations it may read (`"*"` = whole account). Empty allows everything; once set, unlisted namespaces are denied |
 | `env.RUST_LOG` | string | `info` | Log level |
 | `extraEnv` | list | `[]` | Additional env vars (raw envVar objects) |
 | `podSecurityContext` | object | hardened (uid/gid 65532, seccomp) | Pod security context |

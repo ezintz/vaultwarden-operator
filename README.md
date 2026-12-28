@@ -24,46 +24,35 @@ metadata:
   namespace: my-app
 spec:
   syncInterval: "5m"        # optional, default 5m
-  defaultVault: "Kubernetes - Common"  # optional org name to scope all lookups
   data:
     - key: DATABASE_PASSWORD   # key in the output Secret
       secretName: "Prod DB"    # vault item name (full name, case-insensitive)
-      vault: "Kubernetes Secrets"  # optional per-entry override of defaultVault
     - key: API_KEY
-      secretName: "My API Key" # uses defaultVault
+      secretName: "My API Key"
 ```
 
 This creates a `Secret` named `my-app-secrets` in `my-app` with `DATABASE_PASSWORD` and `API_KEY` populated from vault.
 
-### Vault scoping
+### One collection per namespace
 
-`defaultVault` and per-entry `vault` name a Vaultwarden **organization** (case-insensitive exact match). Per-entry `vault` overrides `defaultVault`. Behavior when a vault is set:
+An installation reads one Vaultwarden organization. A `VaultwardenSecret` in the namespace `my-app`
+reads the collection `my-app` of that organization, and nothing else. The name has to match exactly.
 
-- Only items owned by that organization match — personal-vault items are excluded.
-- If the item is not found in that organization, the sync **fails** (Ready=False, `status.lastSyncError` explains) — it never falls back to a same-named item in another vault.
-- A vault name matching multiple organizations is an error; rename one to disambiguate.
+- To give an application its secrets, create a collection with the name of its namespace, let the
+  operator's account view it, and put the entries in it.
+- An entry in several collections can be read by each of those namespaces.
+- Entries of other organizations, of the personal vault, and without a collection are never read.
+- `secretName` is the full name of the entry (case-insensitive). If two entries of the collection have
+  that name, or two collections have the name of the namespace, the sync fails instead of picking one.
+  Entries in the trash or the archive don't count.
+- `defaultVault` and `vault` are not supported. A sync fails when one of them is set.
 
-When neither `vault` nor `defaultVault` is set, the item is matched by name across the whole account (personal vault + all organizations).
+Whoever may create a `VaultwardenSecret` in a namespace can read the collection of that namespace, and
+whoever may name collections in the organization decides which namespace gets which entries. The
+Vaultwarden server tells the operator which entry is in which collection, so it has to be trusted too.
 
-Either way, the name must be the item's full name, and it must be unique within the scope:
-if several items match, the sync fails instead of picking one. Items in the trash are ignored.
-
-### Restricting namespaces
-
-By default, anyone who can create a `VaultwardenSecret` in any namespace can read everything the
-operator's account can see. To limit that, set `vault.accessPolicy` in the Helm values:
-
-```yaml
-vault:
-  accessPolicy:
-    backup: ["Kubernetes - Common"]  # only this organization
-    admin: ["*"]                     # whole account, including the personal vault
-```
-
-Once a policy is set, namespaces it doesn't list are denied. A namespace without `"*"` must set
-`vault` or `defaultVault`. A denied sync fails with the reason in `status.lastSyncError`; a
-`Secret` that was synced earlier is **not** deleted. Without Helm, set `VAULT_ACCESS_POLICY` to the
-same map as JSON. The operator refuses to start if it is invalid.
+A collection or an entry that can't be read is left out with a warning in the operator's log, so that it
+doesn't stop the others.
 
 ### Managed Secret
 
@@ -176,7 +165,7 @@ Check your existing resources for these breaking changes. An affected CR goes `R
 reason in `status.lastSyncError`, and its current `Secret` stays as it is.
 
 - **Full item names only.** Partial matches no longer work; use the item's full name.
-- **Names must be unique in scope.** Rename duplicates, or set `vault` to pick an organization.
+- **Names must be unique.** Rename duplicates.
 - **Other custom fields need `customField`.** An entry without `field` or `customField` still falls back
   from the password to the well-known custom fields and then the notes, but no longer to an arbitrary
   custom field.
@@ -197,14 +186,14 @@ in the Helm chart's `values.yaml`):
   which only controls how often the *already-cached* data is re-applied to the
   managed `Secret`.
 - `VAULT_CACHE_MIN_REFRESH_INTERVAL` (default `30s`) — when a lookup misses (the item
-  isn't in the cache, or names a vault the cache doesn't know about yet), the operator
+  or the namespace's collection isn't in the cache yet), the operator
   triggers one on-demand re-sync and retries before failing, so a just-created or
   just-moved item can become visible in seconds rather than waiting for the next
   background refresh. This cooldown caps how often that on-demand refresh can fire,
   so a batch of CRs failing at once collapses into a single extra `/api/sync` call.
 
-A vault name matching multiple organizations (`VaultAmbiguous`) is a naming conflict,
-not staleness, so it fails immediately without triggering a refresh. The same goes for duplicate item names.
+Two collections or two items with the same name are a naming conflict, not staleness, so they fail
+immediately without triggering a refresh.
 
 ### Force refresh
 
@@ -313,7 +302,8 @@ helm repo update
 # Create credentials Secret first (see below), then:
 helm install vaultwarden-operator vaultwarden-operator/vaultwarden-operator \
   --namespace vaultwarden-operator-system \
-  --create-namespace
+  --create-namespace \
+  --set vault.organizationId=00000000-0000-0000-0000-000000000000  # yours
 ```
 
 See [`charts/vaultwarden-operator/README.md`](charts/vaultwarden-operator/README.md) for the full values reference.
@@ -342,6 +332,8 @@ For API-key auth (bypasses 2FA), also add `VAULTWARDEN_CLIENT_ID` and `VAULTWARD
 
 ### 3. Apply RBAC and Deployment
 
+Set `VAULTWARDEN_ORGANIZATION_ID` in `config/manager/deployment.yaml` to the ID of your organization.
+
 ```sh
 kubectl apply -f config/rbac/
 kubectl apply -f config/manager/
@@ -358,11 +350,11 @@ kubectl apply -f your-vaultwardensecret.yaml
 | Variable | Required | Description |
 |---|---|---|
 | `VAULTWARDEN_URL` | ✅ | Base URL of your Vaultwarden instance |
+| `VAULTWARDEN_ORGANIZATION_ID` | ✅ | ID of the organization to read (see [One collection per namespace](#one-collection-per-namespace)) |
 | `VAULTWARDEN_EMAIL` | ✅ | Login email |
 | `VAULTWARDEN_PASSWORD` | ✅ | Login password |
 | `VAULTWARDEN_CLIENT_ID` | ❌ | API key client ID (bypasses 2FA) |
 | `VAULTWARDEN_CLIENT_SECRET` | ❌ | API key client secret (bypasses 2FA) |
-| `VAULT_ACCESS_POLICY` | ❌ | JSON map of namespace to allowed organizations (see [Restricting namespaces](#restricting-namespaces)) |
 | `RUST_LOG` | ❌ | Log level (default: `info`) |
 
 ## Development
@@ -375,7 +367,7 @@ cargo test
 cargo run --bin crdgen > config/crd/vaultwardensecret.yaml
 
 # Run locally against a cluster (uses in-cluster or ~/.kube/config)
-VAULTWARDEN_URL=... VAULTWARDEN_EMAIL=... VAULTWARDEN_PASSWORD=... cargo run
+VAULTWARDEN_URL=... VAULTWARDEN_ORGANIZATION_ID=... VAULTWARDEN_EMAIL=... VAULTWARDEN_PASSWORD=... cargo run
 
 # Lint
 cargo clippy --all-targets -- -D warnings
@@ -389,16 +381,16 @@ src/
   main.rs          Startup: env config, vault init, spawn tasks, run controller
   crd.rs           VaultwardenSecret CRD types (kube-derive + schemars)
   controller.rs    Reconciler: finalizer, vault fetch, Secret ownership + write, status
-  policy.rs        Namespace -> vault access policy
   health.rs        /healthz, /readyz, and /metrics HTTP server on :8081
   leader.rs        Leader election with a Lease
   metrics.rs       Prometheus metrics
   migrate.rs       Startup migration of pre-1.0 resources
   vault/
     mod.rs         VaultClient: shared session, cached vault, fetch_secrets()
+    collections.rs What a namespace may read: the entries of its collection, kept encrypted
     auth.rs        Prelogin, password/API-key grants, token refresh
     crypto.rs      Bitwarden CipherString, AES-CBC+HMAC, PBKDF2/Argon2id, HKDF, RSA
-    sync.rs        /api/sync model, org-key decrypt, find_item/extract_value
+    sync.rs        /api/sync model, decrypting an item, extract_value
   crdgen.rs        Binary: prints CRD YAML to stdout
 ```
 
@@ -406,7 +398,7 @@ src/
 
 - **Leader election** — you can run several replicas for high availability. One is active; the others take over if it goes away.
 - **All-or-nothing fetch** — if any vault item listed in a CR is not found, the entire sync fails and no partial Secret is written.
-- **Vault cache** — the decrypted vault is refreshed in the background every 5 minutes. Reconciles read from this cache (no per-reconcile HTTP sync).
+- **Vault cache** — refreshed in the background every 5 minutes. Reconciles read from this cache (no per-reconcile HTTP sync). Its entries stay encrypted; a sync decrypts only those of its namespace's collection. The key is in memory too, so this limits what a bug can mix up, not what someone who can read the operator's memory gets.
 - **TLS** — Vaultwarden's certificate is checked against the CA certificates in the image. For a private CA, mount a bundle and point `SSL_CERT_FILE` at it.
 - The operator does **not** expose vault data over HTTP — the server on `:8081` has only `/healthz`, `/readyz`, and `/metrics`.
 

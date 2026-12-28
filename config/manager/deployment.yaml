@@ -41,6 +41,9 @@ spec:
                 secretKeyRef:
                   name: vaultwarden-operator-credentials
                   key: VAULTWARDEN_URL
+            # The organization that has a collection for each namespace. Replace it with yours.
+            - name: VAULTWARDEN_ORGANIZATION_ID
+              value: "00000000-0000-0000-0000-000000000000"
             - name: VAULTWARDEN_EMAIL
               valueFrom:
                 secretKeyRef:
@@ -72,9 +75,6 @@ spec:
             #   value: "5m"
             # - name: VAULT_CACHE_MIN_REFRESH_INTERVAL
             #   value: "30s"
-            # Optional: limit which namespaces may read which organizations.
-            # - name: VAULT_ACCESS_POLICY
-            #   value: '{"backup": ["Kubernetes - Common"], "admin": ["*"]}'
           ports:
             - name: health
               containerPort: 8081

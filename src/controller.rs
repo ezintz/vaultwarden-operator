@@ -42,7 +42,6 @@ use crate::{
     },
     duration::parse_duration,
     metrics::Metrics,
-    policy::AccessPolicy,
     vault::{SecretRequest, SecretSource, VaultClient, VaultError},
 };
 
@@ -66,6 +65,9 @@ pub const FORCE_SYNC_ANNOTATION: &str = "secrets.vaultwarden.io/force-sync";
 /// `spec.target` (see `AppliedMetadata`), so that dropping one from the CR removes it.
 const APPLIED_METADATA_ANNOTATION: &str = "secrets.vaultwarden.io/applied-metadata";
 
+const NO_VAULT_CHOICE: &str = "is not supported: a namespace reads only the collection that \
+                               has its name; remove the setting";
+
 const CONDITION_READY: &str = "Ready";
 const CONDITION_SYNC_FAILED: &str = "SyncFailed";
 
@@ -83,7 +85,6 @@ pub enum ReconcileError {
 pub struct Context {
     pub client: Client,
     pub vault: VaultClient,
-    pub policy: AccessPolicy,
     pub metrics: Arc<Metrics>,
     pub retries: RetryBackoff,
 }
@@ -205,9 +206,7 @@ async fn sync_once(
     };
 
     // Validate the target and build vault lookup requests from the spec.
-    let requests = match validate_target(&vws.spec)
-        .and_then(|()| build_requests(&vws.spec, &ns, &ctx.policy))
-    {
+    let requests = match validate_target(&vws.spec).and_then(|()| build_requests(&vws.spec)) {
         Ok(r) => r,
         Err(msg) => {
             warn!(vws = %name, "invalid spec: {msg}");
@@ -217,7 +216,7 @@ async fn sync_once(
     };
 
     // All-or-nothing vault fetch; results are index-aligned with `requests`.
-    let values = match ctx.vault.fetch_secrets(&requests).await {
+    let values = match ctx.vault.fetch_secrets(&ns, &requests).await {
         Ok(v) => v,
         Err(e) => {
             let msg = format!("failed to fetch Vaultwarden secrets: {e}");
@@ -806,17 +805,16 @@ fn validate_target(spec: &VaultwardenSecretSpec) -> Result<(), String> {
 
 /// Build vault lookup requests from the spec.
 ///
-/// Per entry: `secretName` must not be empty; the entry's `vault` overrides
-/// `spec.defaultVault`; an empty vault is unset.
-/// The value comes from `field` or `customField`; with neither, `SecretSource::Default`.
-/// Every lookup is checked against the operator's access policy for `namespace`.
+/// Per entry: `secretName` must not be empty. The value comes from `field` or
+/// `customField`; with neither, `SecretSource::Default`.
+/// `defaultVault` and `vault` are refused instead of ignored: whoever sets them expects to
+/// read from somewhere other than the namespace's own collection.
 /// `Err` carries a user-facing validation message.
-fn build_requests(
-    spec: &VaultwardenSecretSpec,
-    namespace: &str,
-    policy: &AccessPolicy,
-) -> Result<Vec<SecretRequest>, String> {
-    let default_vault = spec.default_vault.as_deref().filter(|v| !v.is_empty());
+fn build_requests(spec: &VaultwardenSecretSpec) -> Result<Vec<SecretRequest>, String> {
+    let is_set = |vault: &Option<String>| vault.as_deref().is_some_and(|v| !v.is_empty());
+    if is_set(&spec.default_vault) {
+        return Err(format!("spec.defaultVault {NO_VAULT_CHOICE}"));
+    }
 
     spec.data
         .iter()
@@ -828,14 +826,12 @@ fn build_requests(
                     item.key
                 ));
             }
-            let vault = item
-                .vault
-                .as_deref()
-                .filter(|v| !v.is_empty())
-                .or(default_vault);
-            policy
-                .check(namespace, vault)
-                .map_err(|e| format!("spec.data[{i}] (key {:?}): {e}", item.key))?;
+            if is_set(&item.vault) {
+                return Err(format!(
+                    "spec.data[{i}] (key {:?}): vault {NO_VAULT_CHOICE}",
+                    item.key
+                ));
+            }
             let source = match (item.field, item.custom_field.as_deref()) {
                 (Some(_), Some(_)) => Err("field and customField are mutually exclusive"),
                 (None, Some("")) => Err("customField must not be empty"),
@@ -846,7 +842,6 @@ fn build_requests(
             .map_err(|e| format!("spec.data[{i}] (key {:?}): {e}", item.key))?;
             Ok(SecretRequest {
                 name: item.secret_name.clone(),
-                vault: vault.map(str::to_string),
                 source,
             })
         })
@@ -872,11 +867,6 @@ mod tests {
     use super::*;
 
     use crate::crd::SecretField;
-
-    /// `build_requests` without an access policy.
-    fn build_requests(spec: &VaultwardenSecretSpec) -> Result<Vec<SecretRequest>, String> {
-        super::build_requests(spec, "ns", &AccessPolicy::default())
-    }
 
     #[test]
     fn test_retry_backoff() {
@@ -995,33 +985,17 @@ mod tests {
     }
 
     #[test]
-    fn test_build_requests_entry_vault_overrides_default() {
-        let s = spec(
-            "defaultVault: Common\n\
-             data:\n\
-             - key: a\n  secretName: item-a\n  vault: Apollo\n",
-        );
-        let reqs = build_requests(&s).unwrap();
-        assert_eq!(reqs[0].vault.as_deref(), Some("Apollo"));
-    }
-
-    #[test]
-    fn test_build_requests_inherits_default_vault() {
-        let s = spec(
-            "defaultVault: Common\n\
-             data:\n\
-             - key: a\n  secretName: item-a\n",
-        );
-        let reqs = build_requests(&s).unwrap();
-        assert_eq!(reqs[0].vault.as_deref(), Some("Common"));
-    }
-
-    #[test]
-    fn test_build_requests_no_vault() {
-        let s = spec("data:\n- key: a\n  secretName: item-a\n");
-        let reqs = build_requests(&s).unwrap();
-        assert_eq!(reqs[0].vault, None);
-        assert_eq!(reqs[0].name, "item-a");
+    fn a_resource_cannot_choose_another_vault() {
+        for refused in [
+            "defaultVault: Common\ndata: []\n",
+            "defaultVault: Common\ndata:\n- key: a\n  secretName: x\n",
+            "data:\n- key: a\n  secretName: x\n- key: b\n  secretName: x\n  vault: Other\n",
+        ] {
+            let err = build_requests(&spec(refused)).unwrap_err();
+            assert!(err.contains("not supported"), "{err}");
+        }
+        let empty = spec("defaultVault: \"\"\ndata:\n- key: a\n  secretName: x\n  vault: \"\"\n");
+        assert_eq!(build_requests(&empty).unwrap()[0].name, "x");
     }
 
     #[test]
@@ -1052,20 +1026,6 @@ mod tests {
 
         let empty = spec("data:\n- key: a\n  secretName: s3\n  customField: \"\"\n");
         assert!(build_requests(&empty).is_err());
-    }
-
-    #[test]
-    fn test_build_requests_enforces_policy_on_effective_vault() {
-        let policy = AccessPolicy::parse(Some(r#"{"ns": ["Common"]}"#)).unwrap();
-        let check = |yaml: &str| super::build_requests(&spec(yaml), "ns", &policy);
-
-        assert!(check("defaultVault: common\ndata:\n- key: a\n  secretName: i\n").is_ok());
-        assert!(check("data:\n- key: a\n  secretName: i\n").is_err());
-        let err =
-            check("defaultVault: Common\ndata:\n- key: a\n  secretName: i\n  vault: Private\n")
-                .unwrap_err();
-        assert!(err.contains("spec.data[0]"), "{err}");
-        assert!(err.contains("Private"), "{err}");
     }
 
     fn data(pairs: &[(&str, &str)]) -> BTreeMap<String, ByteString> {
@@ -1469,17 +1429,6 @@ mod tests {
     }
 
     #[test]
-    fn test_build_requests_empty_strings_unset() {
-        let s = spec(
-            "defaultVault: \"\"\n\
-             data:\n\
-             - key: a\n  secretName: item-a\n  vault: \"\"\n",
-        );
-        let reqs = build_requests(&s).unwrap();
-        assert_eq!(reqs[0].vault, None);
-    }
-
-    #[test]
     fn test_status_patch_clears_error_on_success() {
         let status = VaultwardenSecretStatus {
             ready: true,
@@ -1505,16 +1454,5 @@ mod tests {
         };
         let patch = status_patch(&status);
         assert_eq!(patch["status"]["lastSyncError"], json!("boom"));
-    }
-
-    #[test]
-    fn test_build_requests_empty_entry_vault_inherits_default() {
-        let s = spec(
-            "defaultVault: Common\n\
-             data:\n\
-             - key: a\n  secretName: item-a\n  vault: \"\"\n",
-        );
-        let reqs = build_requests(&s).unwrap();
-        assert_eq!(reqs[0].vault.as_deref(), Some("Common"));
     }
 }

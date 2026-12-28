@@ -7,6 +7,7 @@
 //! - `start_vault_cache_refresh` — periodically re-syncs the whole vault.
 
 pub mod auth;
+pub mod collections;
 pub mod cose;
 pub mod crypto;
 pub mod sync;
@@ -21,11 +22,10 @@ use tracing::{debug, info, warn};
 
 use crate::metrics::Metrics;
 use auth::{authenticate, refresh_token, AuthError};
+use collections::Snapshot;
 use crypto::VaultKey;
 pub use sync::SecretSource;
-use sync::{
-    decrypt_vault, extract_value, fetch_sync, lookup_item, LookupError, SyncError, SyncResponse,
-};
+use sync::{fetch_sync, LookupError, SyncError, SyncResponse};
 
 /// Shortest pause between background token refreshes.
 const MIN_TOKEN_REFRESH_INTERVAL: Duration = Duration::from_secs(10);
@@ -51,8 +51,6 @@ pub enum VaultError {
 #[derive(Debug, Clone)]
 pub struct SecretRequest {
     pub name: String,
-    /// Organization name to scope the search to; `None` = whole account.
-    pub vault: Option<String>,
     /// Which value of the item to read.
     pub source: SecretSource,
 }
@@ -68,7 +66,7 @@ struct Session {
     /// sync returns a different one, `sym_key` is outdated.
     profile_key: Option<String>,
     /// The decrypted vault cache. `None` until the first successful sync.
-    vault: Option<sync::VaultCache>,
+    vault: Option<Arc<Snapshot>>,
     /// When the vault cache was last successfully refreshed (by either the
     /// background timer or an on-demand refresh-on-miss).
     last_refresh_at: Instant,
@@ -82,6 +80,8 @@ pub struct VaultClient {
     inner: Arc<RwLock<Session>>,
     http: HttpClient,
     base_url: String,
+    /// Id of the only organization that is read.
+    organization: String,
     email: String,
     password: String,
     client_id: Option<String>,
@@ -117,6 +117,7 @@ impl VaultClient {
     /// Runs the full auth flow immediately; returns an error if auth fails.
     pub async fn new(
         base_url: impl Into<String>,
+        organization: String,
         login: Login,
         min_refresh_interval: Duration,
         metrics: Arc<Metrics>,
@@ -160,6 +161,7 @@ impl VaultClient {
             })),
             http,
             base_url,
+            organization,
             email,
             password,
             client_id,
@@ -190,14 +192,15 @@ impl VaultClient {
     /// background refresh (up to `VAULT_CACHE_REFRESH_INTERVAL`).
     pub async fn fetch_secrets(
         &self,
+        namespace: &str,
         requests: &[SecretRequest],
     ) -> Result<Vec<String>, VaultError> {
         let requested_at = Instant::now();
-        match self.try_fetch_secrets(requests).await {
+        match self.try_fetch_secrets(namespace, requests).await {
             Err(VaultError::Lookup(e)) if e.is_stale_miss() => {
                 debug!(err = %e, "cache miss; attempting on-demand refresh");
                 if self.refresh_if_due(requested_at).await {
-                    self.try_fetch_secrets(requests).await
+                    self.try_fetch_secrets(namespace, requests).await
                 } else {
                     Err(VaultError::Lookup(e))
                 }
@@ -208,17 +211,13 @@ impl VaultClient {
 
     async fn try_fetch_secrets(
         &self,
+        namespace: &str,
         requests: &[SecretRequest],
     ) -> Result<Vec<String>, VaultError> {
-        let session = self.inner.read().await;
-        let cache = session.vault.as_ref().ok_or(VaultError::NotInitialized)?;
-
-        let mut result = Vec::with_capacity(requests.len());
-        for req in requests {
-            let item = lookup_item(cache, &req.name, req.vault.as_deref())?;
-            result.push(extract_value(item, &req.source)?.to_string());
-        }
-        Ok(result)
+        let vault = self.inner.read().await.vault.clone();
+        Ok(vault
+            .ok_or(VaultError::NotInitialized)?
+            .read(namespace, requests)?)
     }
 
     /// Refresh the vault cache on demand if the cooldown since the last refresh
@@ -299,20 +298,18 @@ impl VaultClient {
             session.profile_key = Some(sync_resp.profile.key.clone());
             session.sym_key.clone()
         };
-        let (cache, skips) = decrypt_vault(&sync_resp, &sym_key);
-        let new_count = cache.items.len();
+        let vault = Snapshot::new(sync_resp, &sym_key, &self.organization)?;
+        let new_count = vault.count();
 
         let mut session = self.inner.write().await;
-        let old_count = session.vault.as_ref().map(|c| c.items.len());
+        let old_count = session.vault.as_ref().map(|v| v.count());
         if old_count != Some(new_count) {
             info!(
                 ?old_count,
-                new_count,
-                skipped = skips.total(),
-                "vault item count changed on refresh"
+                new_count, "number of entries in the organization changed"
             );
         }
-        session.vault = Some(cache);
+        session.vault = Some(Arc::new(vault));
         session.last_refresh_at = Instant::now();
         debug!(count = new_count, "vault cache refreshed");
         Ok(())
@@ -500,6 +497,7 @@ fn error_chain(e: &dyn std::error::Error) -> String {
 /// Mirrors `InitializeAPIClient` from Go's `init.go`.
 pub async fn initialize_vault_client(
     base_url: &str,
+    organization: &str,
     login: Login,
     min_refresh_interval: Duration,
     metrics: Arc<Metrics>,
@@ -516,6 +514,7 @@ pub async fn initialize_vault_client(
 
         match VaultClient::new(
             base_url,
+            organization.to_string(),
             login.clone(),
             min_refresh_interval,
             metrics.clone(),
@@ -540,6 +539,7 @@ pub async fn initialize_vault_client(
 
 #[cfg(test)]
 mod tests {
+    use super::collections::tests::{collection, entry, sync_as, ORG};
     use super::cose::testing;
     use super::*;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -560,7 +560,6 @@ mod tests {
             } else {
                 (testing::CBC_HMAC, "old")
             };
-            let user_key = testing::key(alg, 1);
             let master_key =
                 crypto::make_master_key("pw", "u@example.com", crypto::KDF_PBKDF2, 1, None, None)
                     .unwrap();
@@ -569,13 +568,6 @@ mod tests {
                 &crypto::stretch_key(&master_key).unwrap().into(),
                 &testing::pad(&testing::key_bytes(alg, 1), 120),
             ));
-            let text = |s: &str| {
-                testing::cipher_string(&testing::encrypt(
-                    testing::header(alg, 1, testing::TEXT),
-                    &user_key,
-                    &testing::pad(s.as_bytes(), 32),
-                ))
-            };
             match path {
                 "/identity/accounts/prelogin" => serde_json::json!({"kdf": 0, "kdfIterations": 1}),
                 "/identity/connect/token" => {
@@ -583,13 +575,15 @@ mod tests {
                     serde_json::json!({"access_token": "t", "refresh_token": "r",
                                        "expires_in": 7200, "Key": wrapped_key})
                 }
-                "/api/sync" => serde_json::json!({
-                    "profile": {"id": "u", "email": "u@example.com", "key": wrapped_key,
-                                "privateKey": null, "organizations": []},
-                    "ciphers": [{"id": "1", "type": 1, "organizationId": null, "notes": null,
-                                 "card": null, "name": text("item"),
-                                 "login": {"password": text(content_type)}}],
-                }),
+                "/api/sync" => {
+                    let mut sync = sync_as(
+                        alg,
+                        vec![collection("c", "my-app")],
+                        vec![entry("item", content_type, &["c"])],
+                    );
+                    sync["profile"]["key"] = wrapped_key.into();
+                    sync
+                }
                 other => panic!("unexpected request: {other}"),
             }
         }
@@ -640,6 +634,7 @@ mod tests {
         let _ = rustls::crypto::ring::default_provider().install_default();
         VaultClient::new(
             server.clone().serve().await,
+            ORG.into(),
             Login {
                 email: "u@example.com".into(),
                 password: "pw".into(),
@@ -698,17 +693,22 @@ mod tests {
         let client = connect(&server, Duration::ZERO).await;
         let request = [SecretRequest {
             name: "item".into(),
-            vault: None,
             source: SecretSource::Default,
         }];
-        assert_eq!(client.fetch_secrets(&request).await.unwrap(), ["old"]);
+        assert_eq!(
+            client.fetch_secrets("my-app", &request).await.unwrap(),
+            ["old"]
+        );
 
         client.refresh_vault_cache().await.unwrap();
         assert_eq!(server.logins.load(Ordering::SeqCst), 1);
 
         server.upgraded.store(true, Ordering::SeqCst);
         client.refresh_vault_cache().await.unwrap();
-        assert_eq!(client.fetch_secrets(&request).await.unwrap(), ["new"]);
+        assert_eq!(
+            client.fetch_secrets("my-app", &request).await.unwrap(),
+            ["new"]
+        );
         assert_eq!(server.logins.load(Ordering::SeqCst), 2);
 
         client.refresh_vault_cache().await.unwrap();

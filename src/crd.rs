@@ -30,12 +30,12 @@ impl std::fmt::Display for SecretField {
 pub struct VaultwardenSecretDataItem {
     /// Key name in the resulting Kubernetes Secret.
     pub key: String,
-    /// Item name to look up in Vaultwarden (full name, case-insensitive).
+    /// Name of the item in the collection that is named like this namespace (full name,
+    /// case-insensitive).
     #[serde(rename = "secretName")]
     pub secret_name: String,
-    /// Vault (Vaultwarden organization name) to search for this item.
-    /// Overrides `spec.defaultVault`. When set, the lookup fails if the item
-    /// is not found within that organization.
+    /// Not supported. A sync fails when it is set: a namespace reads only the
+    /// collection that has its name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vault: Option<String>,
     /// Field to read from the item: `username`, `password`, `notes`, or `uri`
@@ -107,9 +107,8 @@ pub struct VaultwardenSecretSpec {
         skip_serializing_if = "String::is_empty"
     )]
     pub sync_interval: String,
-    /// Default vault (Vaultwarden organization name) to search for all data
-    /// entries; each entry may override this with its own `vault`.
-    /// Unset = search the whole account (personal + all organizations).
+    /// Not supported. A sync fails when it is set: a namespace reads only the
+    /// collection that has its name.
     #[serde(
         rename = "defaultVault",
         default,
