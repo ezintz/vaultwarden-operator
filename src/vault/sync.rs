@@ -1,9 +1,8 @@
-//! Vaultwarden `/api/sync` model, decryption, and item-lookup logic.
+//! Vaultwarden `/api/sync` model, and decryption.
 #![allow(dead_code)]
 //!
 //! Faithfully ports the relevant parts of api_client.go and client.go:
 //! - `decryptCipher` → `decrypt_cipher`
-//! - `findItem`      → `find_item`
 //!
 //! Unlike the Go version, names match exactly and every value has one explicit source.
 
@@ -194,8 +193,6 @@ pub struct SyncOrganization {
 /// Bitwarden cipher types.
 pub const CIPHER_TYPE_LOGIN: u8 = 1;
 pub const CIPHER_TYPE_SECURE_NOTE: u8 = 2;
-pub const CIPHER_TYPE_CARD: u8 = 3;
-pub const CIPHER_TYPE_IDENTITY: u8 = 4;
 
 #[derive(Debug, Deserialize)]
 pub struct SyncCipher {
@@ -224,7 +221,6 @@ pub struct SyncCipher {
     pub data: serde_json::Value,
     pub notes: Option<String>,
     pub login: Option<SyncLogin>,
-    pub card: Option<SyncCard>,
     /// Set while the item is in the trash; `/api/sync` still returns such items.
     #[serde(rename = "deletedDate", default)]
     pub deleted_date: Option<String>,
@@ -246,14 +242,6 @@ pub struct SyncLogin {
 #[derive(Debug, Deserialize)]
 pub struct SyncUri {
     pub uri: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct SyncCard {
-    #[serde(rename = "cardholderName")]
-    pub cardholder_name: Option<String>,
-    pub number: Option<String>,
-    pub code: Option<String>,
 }
 
 /// Custom field type that only points at another field and has no value of its own.
@@ -714,7 +702,6 @@ pub mod tests {
             data: serde_json::Value::Null,
             notes: None,
             login: None,
-            card: None,
             deleted_date: None,
             archived_date: None,
             fields: vec![],
@@ -757,7 +744,6 @@ pub mod tests {
             data: serde_json::Value::Null,
             notes: Some(encrypt_type2(&item_enc, &item_mac, &[5u8; 16], b"note")),
             login: None,
-            card: None,
             deleted_date: None,
             archived_date: None,
             fields: vec![],
@@ -790,7 +776,6 @@ pub mod tests {
             data: serde_json::Value::Null,
             notes: None,
             login: None,
-            card: None,
             deleted_date: None,
             archived_date: None,
             fields: vec![],
@@ -798,6 +783,23 @@ pub mod tests {
 
         let item = decrypt_cipher(&cipher, &key).unwrap();
         assert_eq!(item.organization_id, None);
+    }
+
+    #[test]
+    fn a_card_gives_its_notes_and_fields_only() {
+        let (key, enc_key, mac_key) = make_key();
+        let seal = |text: &[u8]| encrypt_type2(&enc_key, &mac_key, &[0u8; 16], text);
+        // The number is no valid ciphertext, so reading it would fail.
+        let cipher: SyncCipher = serde_json::from_value(serde_json::json!({
+            "id": "card-1", "type": 3, "name": seal(b"card"), "notes": seal(b"a note"),
+            "card": {"number": "unreadable", "code": 7},
+            "fields": [{"name": seal(b"TOKEN"), "value": seal(b"tok"), "type": 1}],
+        }))
+        .unwrap();
+        let item = decrypt_cipher(&cipher, &key).unwrap();
+        let get = |source| extract_value(&item, &source).unwrap().to_string();
+        assert_eq!(get(SecretSource::Field(SecretField::Notes)), "a note");
+        assert_eq!(get(SecretSource::Custom("TOKEN".into())), "tok");
     }
 
     #[test]
@@ -817,7 +819,6 @@ pub mod tests {
             data: serde_json::Value::Null,
             notes: None,
             login: None,
-            card: None,
             deleted_date: None,
             archived_date: None,
             fields: vec![],

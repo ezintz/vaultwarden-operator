@@ -1,7 +1,7 @@
 //! Vaultwarden client: authentication, cached vault sync, and secret lookup.
 //!
 //! `VaultClient` is the central shared state. It holds the authenticated session
-//! (tokens, symmetric key) and a cache of decrypted vault items. It exposes
+//! (tokens, symmetric key) and a cache of the vault, whose entries stay encrypted. It exposes
 //! `fetch_secrets` to the controller and runs background tasks for:
 //! - `start_token_refresh` — proactively refreshes the access token before expiry.
 //! - `start_vault_cache_refresh` — periodically re-syncs the whole vault.
@@ -298,7 +298,7 @@ impl VaultClient {
         self.refresh_vault_cache().await
     }
 
-    /// Re-sync the entire vault and update the decrypted item cache.
+    /// Re-sync the entire vault and replace the cache, whose entries stay encrypted.
     pub async fn refresh_vault_cache(&self) -> Result<(), VaultError> {
         let result = self.try_refresh_vault_cache().await;
         self.inner.write().await.last_attempt_at = Instant::now();
