@@ -1,0 +1,43 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>vaultwarden-operator</title>
+<meta name="description" content="Kubernetes Secrets from Vaultwarden: each namespace gets the entries of its own collection.">
+<style>
+  :root { --ink: #1d2433; --soft: #566078; --line: #b4bccd; --paper: #f7f8fb; --accent: #3a49ad; }
+  * { box-sizing: border-box; margin: 0; }
+  body { background: #fff; color: var(--ink); font: 1.0625rem/1.6 -apple-system, "Segoe UI", Helvetica, Arial, sans-serif; }
+  main { max-width: 68rem; margin: 0 auto; padding: 4rem 1.5rem; }
+  h1 { font-size: 2.25rem; line-height: 1.2; }
+  p { max-width: 42rem; margin-top: 1rem; color: var(--soft); }
+  a { color: var(--accent); }
+  nav { display: flex; flex-wrap: wrap; gap: .75rem; margin: 2rem 0 3rem; }
+  nav a { padding: .55rem 1.1rem; border: 1px solid var(--line); border-radius: .6rem; color: var(--ink); font-weight: 600; text-decoration: none; }
+  nav a:first-child { background: var(--ink); border-color: var(--ink); color: #fff; }
+  nav a:hover { border-color: var(--accent); }
+  a:focus-visible, .diagram:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
+  .diagram { overflow-x: auto; border-radius: 1rem; background: var(--paper); }
+  .diagram img { display: block; width: 100%; min-width: 46rem; height: auto; }
+</style>
+</head>
+<body>
+<main>
+  <h1>vaultwarden-operator</h1>
+  <p>Writes entries of <a href="https://github.com/dani-garcia/vaultwarden">Vaultwarden</a> into Kubernetes
+    Secrets. Each namespace gets the entries of its own collection and nothing else.</p>
+  <nav>
+    <a href="https://github.com/ezintz/vaultwarden-operator#quick-start">Quick start</a>
+    <a href="https://github.com/ezintz/vaultwarden-operator#migrate-from-external-secrets">Migrate from External Secrets</a>
+    <a href="https://github.com/ezintz/vaultwarden-operator/releases">Releases</a>
+    <a href="https://github.com/ezintz/vaultwarden-operator">Source</a>
+  </nav>
+  <div class="diagram" tabindex="0" role="region" aria-label="Diagram">
+    <img src="how-it-works.svg" width="1200" height="1090" alt="Sequence diagram: every minute the operator fetches encrypted entries from Vaultwarden. For a VaultwardenSecret it looks only in the collection with the namespace's name, decrypts what is asked for and writes a Kubernetes Secret, which the application reads. If the entries cannot be read, the Secret stays as it is.">
+  </div>
+  <p>A fork of <a href="https://github.com/jordanruthe/vaultwarden-operator">jordanruthe/vaultwarden-operator</a>.
+    Not an official project of Vaultwarden or Bitwarden.</p>
+</main>
+</body>
+</html>

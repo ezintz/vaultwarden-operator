@@ -42,6 +42,7 @@ where it comes from. Two limits:
 - Immutable releases: Settings, General, Releases.
 - A ruleset for `main`: pull request and the checks of CI required, no force-push.
 - A ruleset for tags `v*`: only the maintainer creates them, nobody changes or deletes them.
+- Pages: Settings, Pages, source "GitHub Actions". A change of `pages/` on `main` deploys it.
 - Private vulnerability reporting, secret scanning with push protection, Dependabot alerts.
 - The maintainer's signing key, added to the account as a *signing* key.
 - After the first pre-release: both packages public, checked by pulling them logged out.

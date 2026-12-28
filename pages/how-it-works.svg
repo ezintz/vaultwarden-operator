@@ -1,0 +1,57 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 1090" role="img" aria-labelledby="t d" font-family="-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="17" fill="#1d2433">
+<title id="t">How a secret gets from Vaultwarden to an application</title>
+<desc id="d">Sequence diagram. Every minute the operator fetches encrypted entries from Vaultwarden over TLS and keeps them encrypted. When a VaultwardenSecret is created or changed, and again after its sync interval, the operator looks only in the collection that has the name of the resource's namespace, decrypts the entries asked for, checks that its copy is still usable, and writes a Kubernetes Secret, which the application reads. If the entries cannot be read, the Secret stays as it is.</desc>
+<defs>
+<marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0 0 10 5 0 10z" fill="#1d2433"/></marker>
+<marker id="b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0 0 10 5 0 10z" fill="#4456c7"/></marker>
+<marker id="c" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0 0 10 5 0 10z" fill="#c26a00"/></marker>
+<g id="lock"><circle r="15" fill="#14806a"/><path d="M-4-1v-3a4 4 0 0 1 8 0v3" fill="none" stroke="#fff" stroke-width="2.2"/><rect x="-6.500" y="-1.500" width="13" height="9.500" rx="2" fill="#fff"/></g>
+</defs>
+<rect width="1200" height="1090" rx="20" fill="#f7f8fb"/>
+<text x="40" y="58" font-size="29" font-weight="700">How a secret gets from Vaultwarden to an application</text>
+<text x="40" y="89" font-size="18" fill="#566078">Two things happen independently: the operator keeps a copy up to date, and namespaces get their secrets.</text>
+
+<!-- lifelines -->
+<g stroke="#b4bccd" stroke-width="2" stroke-dasharray="5 6"><path d="M130 186V980M480 186V980M800 186V980M1080 186V980"/></g>
+<g font-weight="600" text-anchor="middle">
+<g fill="#fff" stroke="#b4bccd" stroke-width="1.500"><rect x="40" y="122" width="180" height="64" rx="12"/><rect x="375" y="122" width="210" height="64" rx="12"/><rect x="990" y="122" width="180" height="64" rx="12"/></g>
+<rect x="710" y="122" width="180" height="64" rx="12" fill="#1d2433"/>
+<text x="130" y="160">Application</text><text x="480" y="149">Kubernetes<tspan x="480" dy="22">the app's namespace</tspan></text><text x="800" y="160" fill="#fff" font-size="19">Operator</text><text x="1080" y="160">Vaultwarden</text>
+</g>
+
+<!-- frame 1 -->
+<rect x="28" y="216" width="1144" height="250" rx="10" fill="#4456c7" fill-opacity=".05" stroke="#4456c7" stroke-opacity=".45" stroke-width="1.500"/>
+<path d="M28 226a10 10 0 0 1 10-10H262V236L248 250H28z" fill="#4456c7"/><text x="44" y="239" fill="#fff" font-weight="600">loop: every minute</text>
+<rect x="793" y="282" width="14" height="156" rx="4" fill="#4456c7"/><rect x="1073" y="282" width="14" height="156" rx="4" fill="#4456c7"/>
+<g stroke="#14806a" stroke-opacity=".2" stroke-width="20" stroke-linecap="round"><path d="M822 296H1058M822 356H1058M822 416H1058"/></g>
+<g stroke-width="2.200" fill="none"><path d="M809 296H1071" stroke="#1d2433" marker-end="url(#a)"/><path d="M809 356H1071" stroke="#1d2433" marker-end="url(#a)"/><path d="M1071 416H809" stroke="#4456c7" stroke-dasharray="8 5" marker-end="url(#b)"/></g>
+<g text-anchor="middle"><text x="940" y="278">log in, when needed</text><text x="940" y="338">fetch the entries</text><text x="940" y="398" fill="#3a49ad" font-weight="600">entries, encrypted</text></g>
+<path d="M322 290H700L716 306V420H322z" fill="#fff" stroke="#4456c7" stroke-opacity=".5"/><path d="M700 290V306H716" fill="none" stroke="#4456c7" stroke-opacity=".5"/>
+<path d="M716 356H792" stroke="#4456c7" stroke-opacity=".6" stroke-dasharray="3 4"/>
+<text x="342" y="322" font-weight="600">The entries stay encrypted here</text><text x="342" y="350">Vaultwarden does not have their key.<tspan x="342" dy="24">The copy is not used once it is five minutes</tspan><tspan x="342" dy="24">old, or a refresh finds the access gone.</tspan></text>
+
+<!-- frame 2 -->
+<rect x="28" y="496" width="1144" height="470" rx="10" fill="#c26a00" fill-opacity=".045" stroke="#c26a00" stroke-opacity=".45" stroke-width="1.500"/>
+<path d="M28 506a10 10 0 0 1 10-10H556V516L542 530H28z" fill="#a85a00"/><text x="44" y="519" fill="#fff" font-weight="600">when a VaultwardenSecret changes, and at its interval</text>
+<rect x="473" y="574" width="14" height="32" rx="4" fill="#7b859b"/><rect x="473" y="782" width="14" height="150" rx="4" fill="#e08a1a"/>
+<rect x="793" y="574" width="14" height="140" rx="4" fill="#4456c7"/><rect x="793" y="714" width="14" height="96" rx="4" fill="#e08a1a"/>
+<rect x="123" y="886" width="14" height="46" rx="4" fill="#e08a1a"/>
+<g stroke="#14806a" stroke-opacity=".2" stroke-width="20" stroke-linecap="round"><path d="M502 590H778M502 796H778"/></g>
+<g stroke-width="2.200" fill="none"><path d="M489 590H791" stroke="#1d2433" marker-end="url(#a)"/><path d="M791 796H489" stroke="#c26a00" marker-end="url(#c)"/><path d="M471 900H139" stroke="#c26a00" marker-end="url(#c)"/></g>
+<g text-anchor="middle"><text x="640" y="572">VaultwardenSecret: which entries</text><text x="640" y="778" fill="#8f4d00" font-weight="600">writes the Secret</text><text x="305" y="882" fill="#8f4d00" font-weight="600">reads the Secret</text></g>
+
+<path d="M850 560H1134L1150 576V806H850z" fill="#fff" stroke="#c26a00" stroke-opacity=".5"/><path d="M1134 560V576H1150" fill="none" stroke="#c26a00" stroke-opacity=".5"/>
+<path d="M808 683H850" stroke="#c26a00" stroke-opacity=".6" stroke-dasharray="3 4"/>
+<text x="872" y="592" font-weight="600">For every sync</text>
+<g font-weight="700" fill="#fff" text-anchor="middle" font-size="15"><circle cx="884" cy="624" r="13" fill="#4456c7"/><circle cx="884" cy="668" r="13" fill="#4456c7"/><circle cx="884" cy="724" r="13" fill="#e08a1a"/><circle cx="884" cy="768" r="13" fill="#4456c7"/><text x="884" y="629">1</text><text x="884" y="673">2</text><text x="884" y="729" fill="#1d2433">3</text><text x="884" y="773">4</text></g>
+<text x="908" y="630">Which namespace asks?</text><text x="908" y="664">Look only in the collection<tspan x="908" dy="21">with that name</tspan></text><text x="908" y="730">Decrypt what is asked for</text><text x="908" y="774">Is the copy still usable?</text>
+
+<path d="M60 570H424L440 586V698H60z" fill="#fff" stroke="#c26a00" stroke-opacity=".5"/><path d="M424 570V586H440" fill="none" stroke="#c26a00" stroke-opacity=".5"/>
+<text x="80" y="602" font-weight="600">One namespace, one collection</text><text x="80" y="630">A namespace cannot ask for the entries of<tspan x="80" dy="24">another one. If two collections have its</tspan><tspan x="80" dy="24">name, it gets nothing.</tspan></text>
+
+<path d="M600 838H1134L1150 854V942H600z" fill="#fff" stroke="#c26a00" stroke-opacity=".5"/><path d="M1134 838V854H1150" fill="none" stroke="#c26a00" stroke-opacity=".5"/>
+<text x="620" y="870" font-weight="600">If the entries cannot be read, the Secret stays as it is</text><text x="620" y="898">Vaultwarden is away, the login is refused, an entry is missing:<tspan x="620" dy="24">applications keep what they have, and the resource says why.</tspan></text>
+
+<!-- legend -->
+<g transform="translate(40 1024)" font-size="16"><rect y="-14" width="14" height="28" rx="4" fill="#4456c7"/><text x="24" y="6">entries are encrypted</text><rect x="262" y="-14" width="14" height="28" rx="4" fill="#e08a1a"/><text x="286" y="6">the requested values are readable here</text><path d="M620 0H670" stroke="#14806a" stroke-opacity=".25" stroke-width="20" stroke-linecap="round"/><path d="M616 0H674" stroke="#1d2433" stroke-width="2.200"/><text x="692" y="6">inside TLS</text></g>
+</svg>
