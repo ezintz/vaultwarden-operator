@@ -64,6 +64,12 @@ pub enum CryptoError {
     OrgKeyLength(usize),
     #[error("unexpected symmetric key length: expected 64, got {0}")]
     SymKeyLength(usize),
+    #[error(
+        "the account's key derivation is unknown, too weak or too costly; allowed are PBKDF2 with \
+         5,000 to 2,000,000 iterations, and Argon2id with 2 to 10 iterations, 15 to 128 MiB and \
+         a parallelism of 1 to 16"
+    )]
+    KdfCost,
     #[error("KDF error: {0}")]
     Kdf(String),
     #[error("HKDF expand error")]
@@ -155,7 +161,8 @@ impl CipherString {
 
         let enc_type: u8 = type_str
             .parse()
-            .map_err(|_| CryptoError::Format(format!("invalid type: {type_str}")))?;
+            // It could be a text that was never encrypted, so the message does not repeat it.
+            .map_err(|_| CryptoError::Format("invalid type".into()))?;
 
         match enc_type {
             ENC_TYPE_AES_CBC256_B64 => {
@@ -300,6 +307,9 @@ pub fn decrypt_str(s: &str, key: &VaultKey) -> Result<String, CryptoError> {
 /// - PBKDF2: PBKDF2-HMAC-SHA256; salt = lowercase-trimmed email.
 /// - Argon2id: salt = SHA-256 of that email; memory in MiB from server → converted to KiB;
 ///   defaults 64 MiB / parallelism 4.
+///
+/// The limits are those of Bitwarden's clients, except that less memory is allowed. A server
+/// that names too little would get a hash from which the password is easy to guess.
 pub fn make_master_key(
     password: &str,
     email: &str,
@@ -312,10 +322,8 @@ pub fn make_master_key(
 
     match kdf_type {
         KDF_PBKDF2 => {
-            if iterations < 1 {
-                return Err(CryptoError::Kdf(format!(
-                    "PBKDF2 iterations must be >= 1, got {iterations}"
-                )));
+            if !(5000..=2_000_000).contains(&iterations) {
+                return Err(CryptoError::KdfCost);
             }
             use pbkdf2::pbkdf2_hmac;
             let mut key = vec![0u8; 32];
@@ -323,11 +331,15 @@ pub fn make_master_key(
             Ok(key)
         }
         KDF_ARGON2ID => {
-            let mem_kib = memory_mib
-                .unwrap_or(64)
-                .checked_mul(1024) // MiB → KiB
-                .ok_or_else(|| CryptoError::Kdf("argon2 memory is too large".into()))?;
+            let memory_mib = memory_mib.unwrap_or(64);
             let par = parallelism.unwrap_or(4);
+            if !(2..=10).contains(&iterations)
+                || !(15..=128).contains(&memory_mib)
+                || !(1..=16).contains(&par)
+            {
+                return Err(CryptoError::KdfCost);
+            }
+            let mem_kib = memory_mib * 1024;
             use argon2::{Algorithm, Argon2, Params, Version};
             let params = Params::new(mem_kib, iterations, par, Some(32))
                 .map_err(|e| CryptoError::Kdf(format!("argon2 params: {e}")))?;
@@ -695,6 +707,32 @@ mod tests {
             key.iter().map(|b| format!("{b:02x}")).collect::<String>(),
             "b441ca7937d9df42a1fc87afe457521bd91186c23f033979d29ec947a5e53224"
         );
+    }
+
+    #[test]
+    fn a_weak_or_costly_key_derivation_is_refused() {
+        for (kdf, iterations, memory, parallelism) in [
+            (KDF_PBKDF2, 4999, None, None),
+            (KDF_PBKDF2, 2_000_001, None, None),
+            (KDF_ARGON2ID, 1, None, None),
+            (KDF_ARGON2ID, 11, None, None),
+            (KDF_ARGON2ID, 3, Some(14), None),
+            (KDF_ARGON2ID, 3, Some(129), None),
+            (KDF_ARGON2ID, 3, None, Some(0)),
+            (KDF_ARGON2ID, 3, None, Some(17)),
+        ] {
+            let key = make_master_key("pw", "u@example.com", kdf, iterations, memory, parallelism);
+            assert!(
+                matches!(key, Err(CryptoError::KdfCost)),
+                "{kdf} {iterations}"
+            );
+        }
+    }
+
+    #[test]
+    fn text_that_is_not_encrypted_is_not_repeated_in_the_error() {
+        let err = CipherString::parse("hunter2.x").err().unwrap();
+        assert!(!format!("{err} {err:?}").contains("hunter2"));
     }
 
     #[test]

@@ -33,7 +33,9 @@ use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, EnvFilte
 use controller::{error_policy, force_sync_predicate, reconcile, Context, RetryBackoff};
 use crd::VaultwardenSecret;
 use metrics::Metrics;
-use vault::{initialize_vault_client, CachePolicy, Login};
+use vault::{
+    api_key, initialize_vault_client, CachePolicy, CredentialSource, Credentials, Login, Server,
+};
 
 /// Default vault cache refresh interval. Reconciles read the in-memory cache; this
 /// controls how fresh that cache is (independent of per-CR `spec.syncInterval`).
@@ -205,30 +207,33 @@ async fn start(
     // Configuration from environment (only read after becoming leader so standby
     // pods don't need vault credentials or establish Vaultwarden sessions)
     // ---------------------------------------------------------------------------
-    let vault_url = required_env("VAULTWARDEN_URL")?;
+    let authority = optional_env("VAULTWARDEN_CA_FILE")
+        .map(|file| std::fs::read(&file).map_err(|e| anyhow::anyhow!("cannot read {file}: {e}")))
+        .transpose()?;
+    let server = Server::new(
+        &required_env("VAULTWARDEN_URL")?,
+        match optional_env("VAULTWARDEN_ALLOW_HTTP").as_deref() {
+            None | Some("false") => false,
+            Some("true") => true,
+            Some(_) => anyhow::bail!("VAULTWARDEN_ALLOW_HTTP must be true or false"),
+        },
+        authority.as_deref(),
+    )
+    .map_err(|e| anyhow::anyhow!("VAULTWARDEN_URL or VAULTWARDEN_CA_FILE: {e}"))?;
     let organization = uuid::Uuid::parse_str(required_env("VAULTWARDEN_ORGANIZATION_ID")?.trim())
         .map_err(|e| anyhow::anyhow!("invalid VAULTWARDEN_ORGANIZATION_ID: {e}"))?
         .to_string();
     let vault_email = required_env("VAULTWARDEN_EMAIL")?;
-    let vault_password = required_env("VAULTWARDEN_PASSWORD")?;
-    let client_id = optional_env("VAULTWARDEN_CLIENT_ID");
-    let client_secret = optional_env("VAULTWARDEN_CLIENT_SECRET");
-    match (client_id.is_some(), client_secret.is_some()) {
-        (true, true) => info!("auth mode: API key (client_credentials grant)"),
-        (false, false) => info!(
-            "auth mode: password grant (set VAULTWARDEN_CLIENT_ID and \
-             VAULTWARDEN_CLIENT_SECRET to use the API key and bypass 2FA)"
-        ),
-        (id, _) => warn!(
-            "only {} is set; both VAULTWARDEN_CLIENT_ID and VAULTWARDEN_CLIENT_SECRET \
-             are required for API-key auth, falling back to password grant",
-            if id {
-                "VAULTWARDEN_CLIENT_ID"
-            } else {
-                "VAULTWARDEN_CLIENT_SECRET"
-            }
-        ),
-    }
+    let credentials = match optional_env("VAULTWARDEN_CREDENTIALS_DIR") {
+        Some(directory) => CredentialSource::Directory(directory.into()),
+        None => CredentialSource::Fixed(Credentials {
+            password: required_env("VAULTWARDEN_PASSWORD")?,
+            api_key: api_key(
+                optional_env("VAULTWARDEN_CLIENT_ID"),
+                optional_env("VAULTWARDEN_CLIENT_SECRET"),
+            ),
+        }),
+    };
 
     let cache_refresh_interval = env_duration(
         "VAULT_CACHE_REFRESH_INTERVAL",
@@ -276,13 +281,11 @@ async fn start(
     // Vault client init (fails fast → process exits if Vaultwarden is unreachable)
     // ---------------------------------------------------------------------------
     let vault_client = initialize_vault_client(
-        &vault_url,
+        server,
         &organization,
         Login {
             email: vault_email,
-            password: vault_password,
-            client_id,
-            client_secret,
+            credentials,
             device_id,
         },
         CachePolicy {
@@ -384,6 +387,8 @@ async fn run_controller(
 
     Controller::for_stream(vws_stream, reader)
         .owns(secrets_api, watcher::Config::default())
+        // Each holds decrypted values, and the entries it reads, until it is done.
+        .with_config(kube::runtime::controller::Config::default().concurrency(10))
         .graceful_shutdown_on(shutdown)
         .run(reconcile, error_policy, Arc::new(ctx))
         .for_each(|result| async move {

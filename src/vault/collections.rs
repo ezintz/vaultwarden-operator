@@ -10,9 +10,14 @@ use tracing::{debug, warn};
 
 use super::crypto::{decrypt_org_key, decrypt_private_key, decrypt_str, VaultKey};
 use super::sync::{
-    decrypt_cipher, decrypt_name, extract_value, LookupError, SyncCipher, SyncError, SyncResponse,
+    decrypt_cipher, decrypt_name, extract_value, shown_id, LookupError, Skipped, SyncCipher,
+    SyncError, SyncResponse,
 };
 use super::SecretRequest;
+
+/// What Kubernetes accepts. Checked while reading, so that many large values don't fill the
+/// memory first.
+const LARGEST_SECRET: usize = 1 << 20;
 
 /// One organization as of one sync.
 pub struct Snapshot {
@@ -44,19 +49,22 @@ impl Snapshot {
         let key = decrypt_org_key(&membership.key, &private_key)?;
 
         let mut collections: HashMap<String, Vec<String>> = HashMap::new();
+        let mut entries: HashMap<String, Vec<Arc<SyncCipher>>> = HashMap::new();
+        let mut unreadable = Skipped::default();
         for collection in sync.collections {
             if collection.organization_id != organization {
                 continue;
             }
             match decrypt_str(&collection.name, &key) {
-                Ok(name) => collections.entry(name).or_default().push(collection.id),
-                Err(e) => {
-                    warn!(collection_id = %collection.id, err = %e, "cannot read a collection's name; leaving it out")
+                Ok(name) => {
+                    entries.insert(collection.id.clone(), Vec::new());
+                    collections.entry(name).or_default().push(collection.id);
                 }
+                Err(e) => unreadable.add(&collection.id, &e),
             }
         }
+        unreadable.warn("collections whose name cannot be read are left out");
 
-        let mut entries: HashMap<String, Vec<Arc<SyncCipher>>> = HashMap::new();
         let mut count = 0;
         for mut cipher in sync.ciphers {
             // Trashed and archived entries must not make a live one's name ambiguous.
@@ -71,8 +79,11 @@ impl Snapshot {
                 .into_iter()
                 .collect();
             let cipher = Arc::new(cipher);
+            // An ID without a readable collection could never be asked for.
             for id in ids {
-                entries.entry(id).or_default().push(cipher.clone());
+                if let Some(entries) = entries.get_mut(&id) {
+                    entries.push(cipher.clone());
+                }
             }
         }
 
@@ -107,15 +118,16 @@ impl Snapshot {
         };
 
         let mut by_name: HashMap<String, Vec<&SyncCipher>> = HashMap::new();
+        let mut unreadable = Skipped::default();
         for cipher in self.entries.get(id).into_iter().flatten() {
             match decrypt_name(cipher, &self.key) {
                 Ok(name) => by_name.entry(name.to_lowercase()).or_default().push(cipher),
-                Err(e) => {
-                    warn!(cipher_id = %cipher.id, err = %e, "cannot read an entry's name; leaving it out")
-                }
+                Err(e) => unreadable.add(&cipher.id, &e),
             }
         }
+        unreadable.warn("entries whose name cannot be read are left out");
 
+        let mut size = 0;
         requests
             .iter()
             .map(|request| {
@@ -136,10 +148,15 @@ impl Snapshot {
                     }
                 };
                 let item = decrypt_cipher(cipher, &self.key).map_err(|e| {
-                    warn!(cipher_id = %cipher.id, err = %e, "cannot decrypt an entry");
+                    warn!(cipher_id = shown_id(&cipher.id), err = %e, "cannot decrypt an entry");
                     LookupError::Unreadable(name.clone())
                 })?;
-                extract_value(&item, &request.source).map(str::to_string)
+                let value = extract_value(&item, &request.source)?;
+                size += value.len();
+                if size > LARGEST_SECRET {
+                    return Err(LookupError::TooLarge);
+                }
+                Ok(value.to_string())
             })
             .collect()
     }
@@ -239,6 +256,22 @@ pub mod tests {
 
     fn two_apps() -> Vec<Value> {
         vec![collection("a", "app-a"), collection("b", "app-b")]
+    }
+
+    #[test]
+    fn more_than_a_secret_can_hold_is_refused() {
+        let all = open(sync(
+            two_apps(),
+            vec![entry("big", &"x".repeat(LARGEST_SECRET / 2), &["a"])],
+        ))
+        .unwrap();
+        let request = SecretRequest {
+            name: "big".into(),
+            source: SecretSource::Field(SecretField::Password),
+        };
+        assert!(all.read("app-a", &vec![request.clone(); 2]).is_ok());
+        let result = all.read("app-a", &vec![request; 3]);
+        assert!(matches!(result, Err(LookupError::TooLarge)));
     }
 
     #[test]

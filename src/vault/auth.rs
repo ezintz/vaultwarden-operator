@@ -6,6 +6,8 @@ use thiserror::Error;
 use tracing::{debug, info};
 
 use super::crypto::{decrypt_symmetric_key, hash_password, make_master_key, CryptoError, VaultKey};
+use super::login::Credentials;
+use super::server::{read_body, read_json, HttpError, LARGEST_LOGIN, LARGEST_VAULT};
 
 /// Bitwarden client version sent when logging in. Vaultwarden 1.38 rejects logins without it.
 ///
@@ -17,10 +19,30 @@ const CLIENT_VERSION: (&str, &str) = ("Bitwarden-Client-Version", "2026.10.1");
 
 #[derive(Debug, Error)]
 pub enum AuthError {
-    #[error("HTTP error: {0}")]
-    Http(#[from] reqwest::Error),
-    #[error("server returned {status}: {body}")]
-    Server { status: u16, body: String },
+    #[error("{0}")]
+    Http(#[from] HttpError),
+    #[error(
+        "Vaultwarden refuses the email, the password or the API key, or the account is disabled"
+    )]
+    Refused,
+    #[error(
+        "the account has two-step login, so the operator needs its API key \
+         (VAULTWARDEN_CLIENT_ID and VAULTWARDEN_CLIENT_SECRET)"
+    )]
+    SecondFactor,
+    #[error(
+        "Vaultwarden refused these credentials before; the next try with them is a few minutes \
+         away, and with others at the next refresh"
+    )]
+    RefusedBefore,
+    #[error(
+        "too many logins, says Vaultwarden or a proxy before it; the next try is a minute away"
+    )]
+    RateLimited,
+    #[error("VAULTWARDEN_PASSWORD does not fit the account: its key cannot be decrypted ({0})")]
+    WrongPassword(CryptoError),
+    #[error("cannot read VAULTWARDEN_PASSWORD: {0}")]
+    NoPassword(std::io::ErrorKind),
     #[error("crypto error: {0}")]
     Crypto(#[from] CryptoError),
     #[error(
@@ -32,6 +54,21 @@ pub enum AuthError {
     NoRefreshToken,
     #[error("profile key is empty")]
     EmptyProfileKey,
+}
+
+impl AuthError {
+    pub fn is_refusal(&self) -> bool {
+        matches!(
+            self,
+            Self::Refused | Self::SecondFactor | Self::WrongPassword(_)
+        )
+    }
+}
+
+impl From<reqwest::Error> for AuthError {
+    fn from(e: reqwest::Error) -> Self {
+        Self::Http(e.into())
+    }
 }
 
 /// KDF parameters returned by `/identity/accounts/prelogin`.
@@ -79,13 +116,7 @@ pub async fn prelogin(
     let body = serde_json::json!({ "email": email });
 
     let resp = http.post(&url).json(&body).send().await?;
-    if !resp.status().is_success() {
-        let status = resp.status().as_u16();
-        let body = resp.text().await.unwrap_or_default();
-        return Err(AuthError::Server { status, body });
-    }
-
-    Ok(resp.json::<PreloginResponse>().await?)
+    Ok(read_json(resp, LARGEST_LOGIN).await?)
 }
 
 /// Full authentication flow.
@@ -101,11 +132,11 @@ pub async fn authenticate(
     http: &HttpClient,
     base_url: &str,
     email: &str,
-    password: &str,
-    client_id: Option<&str>,
-    client_secret: Option<&str>,
+    credentials: &Credentials,
     device_id: &str,
 ) -> Result<(String, String, u64, VaultKey), AuthError> {
+    let password = credentials.password.as_str();
+
     // Step 1: KDF params.
     let pre = prelogin(http, base_url, email).await?;
     info!(
@@ -132,7 +163,7 @@ pub async fn authenticate(
     .expect("key derivation does not panic")?;
 
     // Step 3: Login.
-    let token_resp = if let (Some(id), Some(secret)) = (client_id, client_secret) {
+    let token_resp = if let Some((id, secret)) = &credentials.api_key {
         info!("using API-key (client_credentials) grant");
         login_with_api_key(http, base_url, id, secret, device_id).await?
     } else {
@@ -150,7 +181,8 @@ pub async fn authenticate(
     };
 
     // Step 5: Decrypt symmetric key.
-    let sym_key = decrypt_symmetric_key(&enc_key, &master_key)?;
+    // With an API key the server did not check the password.
+    let sym_key = decrypt_symmetric_key(&enc_key, &master_key).map_err(AuthError::WrongPassword)?;
     info!("authentication successful");
 
     Ok((
@@ -186,13 +218,7 @@ pub async fn refresh_token(
         .send()
         .await?;
 
-    if !resp.status().is_success() {
-        let status = resp.status().as_u16();
-        let body = resp.text().await.unwrap_or_default();
-        return Err(AuthError::Server { status, body });
-    }
-
-    let tok: TokenResponse = resp.json().await?;
+    let tok: TokenResponse = read_json(resp, LARGEST_LOGIN).await?;
     debug!("token refreshed successfully");
     let new_rt = if tok.refresh_token.is_empty() {
         None
@@ -259,11 +285,11 @@ async fn do_token_request(
 
     if !resp.status().is_success() {
         let status = resp.status().as_u16();
-        let body = resp.text().await.unwrap_or_default();
-        return Err(login_error(status, body));
+        let body = read_body(resp, LARGEST_LOGIN).await.unwrap_or_default();
+        return Err(login_error(status, &body));
     }
 
-    Ok(resp.json::<TokenResponse>().await?)
+    Ok(read_json(resp, LARGEST_LOGIN).await?)
 }
 
 async fn fetch_profile_key(
@@ -277,13 +303,7 @@ async fn fetch_profile_key(
         .send()
         .await?;
 
-    if !resp.status().is_success() {
-        let status = resp.status().as_u16();
-        let body = resp.text().await.unwrap_or_default();
-        return Err(AuthError::Server { status, body });
-    }
-
-    let r: ProfileKeyResponse = resp.json().await?;
+    let r: ProfileKeyResponse = read_json(resp, LARGEST_VAULT).await?;
     if r.profile.key.is_empty() {
         return Err(AuthError::EmptyProfileKey);
     }
@@ -291,13 +311,16 @@ async fn fetch_profile_key(
 }
 
 /// The error for a rejected login.
-fn login_error(status: u16, body: String) -> AuthError {
-    let code = serde_json::from_str::<serde_json::Value>(&body)
-        .ok()
-        .and_then(|v| Some(v.get("error")?.as_str()?.to_string()));
-    match code.as_deref() {
-        Some("invalid_client_version") => AuthError::ClientTooOld,
-        _ => AuthError::Server { status, body },
+fn login_error(status: u16, body: &[u8]) -> AuthError {
+    let body: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
+    if body["error"] == "invalid_client_version" {
+        return AuthError::ClientTooOld;
+    }
+    let second_factor = ["TwoFactorProviders", "TwoFactorProviders2"];
+    match status {
+        400 | 401 if second_factor.iter().any(|k| !body[k].is_null()) => AuthError::SecondFactor,
+        400 | 401 => AuthError::Refused,
+        _ => HttpError::Status(status).into(),
     }
 }
 
@@ -309,18 +332,28 @@ mod tests {
     fn test_login_error() {
         let v2 = r#"{"error":"invalid_client_version","error_description":"Please update your app to continue using Bitwarden"}"#;
         assert!(matches!(
-            login_error(400, v2.to_string()),
+            login_error(400, v2.as_bytes()),
             AuthError::ClientTooOld
         ));
         for other in [
             r#"{"error":"invalid_grant"}"#,
             r#"{"error":""}"#,
             "not json",
+            "[]",
         ] {
             assert!(matches!(
-                login_error(400, other.to_string()),
-                AuthError::Server { status: 400, .. }
+                login_error(400, other.as_bytes()),
+                AuthError::Refused
             ));
+            // Too many logins, or a server that is down: not the fault of the credentials.
+            for status in [429, 502] {
+                assert!(!login_error(status, other.as_bytes()).is_refusal());
+            }
         }
+        let second = r#"{"error":"invalid_grant","TwoFactorProviders":["0"]}"#;
+        assert!(matches!(
+            login_error(400, second.as_bytes()),
+            AuthError::SecondFactor
+        ));
     }
 }

@@ -209,8 +209,21 @@ the values they have.
 | A collection or an entry is gone, or no longer visible to the account | The sync of what uses it fails after the next refresh |
 
 Resources that failed in the first two cases sync again within about two minutes after the cause is gone,
-all others at their next `syncInterval`, without a restart. To take a value away
+all others at their next `syncInterval`, without a restart. After a refused login it can take ten minutes, if
+the credentials stay the same (see [Change the operator's password](#change-the-operators-password)). To take a value away
 from an application, delete its `VaultwardenSecret`, and change the value where it is used.
+
+### Change the operator's password
+
+Change it in Vaultwarden, then in the operator's credentials Secret. No restart is needed: Kubernetes
+passes the new Secret on within about a minute, and the operator reads it for the next login. Until it has
+logged in, the operator uses its last copy of the vault. Syncs only fail if that gets older than
+`VAULT_CACHE_MAX_AGE` before then, and existing Secrets stay either way. One line break at the end of a value is ignored. The same goes for the API key. A new address,
+email or certificate authority needs a restart.
+
+After a refused login the operator offers the same password again only after 1, 2, 4, 8 and then every 10
+minutes, also at startup. A changed one is tried at the next refresh. A restart tries at once.
+If Vaultwarden answers that there are too many logins, the operator waits a minute.
 
 ### Force refresh
 
@@ -344,7 +357,7 @@ kubectl create secret generic vaultwarden-operator-credentials \
   --from-literal=VAULTWARDEN_PASSWORD=supersecret
 ```
 
-For API-key auth (bypasses 2FA), also add `VAULTWARDEN_CLIENT_ID` and `VAULTWARDEN_CLIENT_SECRET` to the above Secret. The manifest references them as optional keys, so they are used automatically when present; the operator logs `using API-key (client_credentials) grant` at startup.
+For API-key auth (bypasses 2FA), also add `VAULTWARDEN_CLIENT_ID` and `VAULTWARDEN_CLIENT_SECRET` to the above Secret. They are used when both are present; the operator logs `using API-key (client_credentials) grant` at startup.
 
 ### 3. Apply RBAC and Deployment
 
@@ -365,9 +378,12 @@ kubectl apply -f your-vaultwardensecret.yaml
 
 | Variable | Required | Description |
 |---|---|---|
-| `VAULTWARDEN_URL` | ✅ | Base URL of your Vaultwarden instance |
+| `VAULTWARDEN_URL` | ✅ | Base URL of your Vaultwarden instance, with `https://` |
+| `VAULTWARDEN_ALLOW_HTTP` | ❌ | `true` allows an address with `http://`. Everyone between the operator and Vaultwarden can then read the login and change the answers |
+| `VAULTWARDEN_CA_FILE` | ❌ | File with the certificate authority (PEM) of your Vaultwarden. Then no other authority is trusted |
 | `VAULTWARDEN_ORGANIZATION_ID` | ✅ | ID of the organization to read (see [One collection per namespace](#one-collection-per-namespace)) |
 | `VAULTWARDEN_EMAIL` | ✅ | Login email |
+| `VAULTWARDEN_CREDENTIALS_DIR` | ❌ | Directory with the next three as files, read again for every login. The chart and the manifest use it. Without it, they are environment variables, and a change needs a restart |
 | `VAULTWARDEN_PASSWORD` | ✅ | Login password |
 | `VAULTWARDEN_CLIENT_ID` | ❌ | API key client ID (bypasses 2FA) |
 | `VAULTWARDEN_CLIENT_SECRET` | ❌ | API key client secret (bypasses 2FA) |
@@ -404,6 +420,8 @@ src/
   vault/
     mod.rs         VaultClient: shared session, cached vault, fetch_secrets()
     collections.rs What a namespace may read: the entries of its collection, kept encrypted
+    server.rs      Connection to Vaultwarden: TLS, limits, errors
+    login.rs       The operator's credentials, and pauses after a refused login
     auth.rs        Prelogin, password/API-key grants, token refresh
     crypto.rs      Bitwarden CipherString, AES-CBC+HMAC, PBKDF2/Argon2id, HKDF, RSA
     sync.rs        /api/sync model, decrypting an item, extract_value
@@ -415,7 +433,9 @@ src/
 - **Leader election** — you can run several replicas for high availability. One is active; the others take over if it goes away.
 - **All-or-nothing fetch** — if any vault item listed in a CR is not found, the entire sync fails and no partial Secret is written.
 - **Vault cache** — refreshed in the background every minute. Reconciles read from this cache (no per-reconcile HTTP sync). Its entries stay encrypted; a sync decrypts only those of its namespace's collection. The key is in memory too, so this limits what a bug can mix up, not what someone who can read the operator's memory gets.
-- **TLS** — Vaultwarden's certificate is checked against the CA certificates in the image. For a private CA, mount a bundle and point `SSL_CERT_FILE` at it.
+- **Connection to Vaultwarden** — its certificate is checked against the CA certificates in the image, or only against yours (`VAULTWARDEN_CA_FILE`). Redirects are not followed, and proxy settings in the environment are ignored.
+- **Limits** — a vault may have 48 MiB, as sent by Vaultwarden, and one entry 4 MiB. A larger vault is not read; a larger entry is left out, and the log names its ID. An account may see 50,000 entries, in all its organizations. Its key derivation may be PBKDF2 with 5,000 to 2,000,000 iterations, or Argon2id with 2 to 10 iterations, 15 to 128 MiB and a parallelism of 1 to 16. Ten resources are synced at a time.
+- **Logs** — neither the log nor the status of a resource repeats what Vaultwarden answered, except for the IDs of entries and collections, and the names in a certificate that does not fit.
 - The operator does **not** expose vault data over HTTP — the server on `:8081` has only `/healthz`, `/readyz`, and `/metrics`.
 
 ## License

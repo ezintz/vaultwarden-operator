@@ -46,26 +46,15 @@ spec:
                 secretKeyRef:
                   name: {{ .Values.credentials.existingSecret }}
                   key: VAULTWARDEN_EMAIL
-            - name: VAULTWARDEN_PASSWORD
-              valueFrom:
-                secretKeyRef:
-                  name: {{ .Values.credentials.existingSecret }}
-                  key: VAULTWARDEN_PASSWORD
-            # Optional API-key credentials. Picked up automatically when present
-            # in the credentials Secret; the operator then uses the
-            # client_credentials grant, which bypasses 2FA.
-            - name: VAULTWARDEN_CLIENT_ID
-              valueFrom:
-                secretKeyRef:
-                  name: {{ .Values.credentials.existingSecret }}
-                  key: VAULTWARDEN_CLIENT_ID
-                  optional: true
-            - name: VAULTWARDEN_CLIENT_SECRET
-              valueFrom:
-                secretKeyRef:
-                  name: {{ .Values.credentials.existingSecret }}
-                  key: VAULTWARDEN_CLIENT_SECRET
-                  optional: true
+            # The password and the optional API key are read from here for every login.
+            - name: VAULTWARDEN_CREDENTIALS_DIR
+              value: /etc/vaultwarden/credentials
+            {{- if .Values.vault.ca.configMap }}
+            - name: VAULTWARDEN_CA_FILE
+              value: /etc/vaultwarden/ca/{{ .Values.vault.ca.key }}
+            {{- end }}
+            - name: VAULTWARDEN_ALLOW_HTTP
+              value: {{ .Values.vault.allowHttp | quote }}
             - name: HEALTH_PORT
               value: {{ .Values.healthPort | quote }}
             - name: RUST_LOG
@@ -108,9 +97,26 @@ spec:
           volumeMounts:
             - mountPath: /tmp
               name: tmp
+            - mountPath: /etc/vaultwarden/credentials
+              name: credentials
+              readOnly: true
+            {{- if .Values.vault.ca.configMap }}
+            - mountPath: /etc/vaultwarden/ca
+              name: ca
+              readOnly: true
+            {{- end }}
       volumes:
         - name: tmp
           emptyDir: {}
+        - name: credentials
+          secret:
+            secretName: {{ .Values.credentials.existingSecret }}
+            defaultMode: 0440
+        {{- with .Values.vault.ca.configMap }}
+        - name: ca
+          configMap:
+            name: {{ . }}
+        {{- end }}
       terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
       {{- with .Values.nodeSelector }}
       nodeSelector:

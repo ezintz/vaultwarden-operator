@@ -27,8 +27,8 @@ kubectl create secret generic vaultwarden-operator-credentials \
 ```
 
 For API-key auth (bypasses 2FA), also add `VAULTWARDEN_CLIENT_ID` and
-`VAULTWARDEN_CLIENT_SECRET` to the same Secret. The chart wires them in
-automatically (as optional keys), and the operator logs
+`VAULTWARDEN_CLIENT_SECRET` to the same Secret. They are used when both
+are present, and the operator logs
 `using API-key (client_credentials) grant` at startup when they are present.
 
 ### 2. Install the chart
@@ -101,6 +101,9 @@ kubectl delete crd vaultwardensecrets.secrets.vaultwarden.io
 | `rbac.create` | bool | `true` | Create ClusterRole and ClusterRoleBinding |
 | `credentials.existingSecret` | string | `vaultwarden-operator-credentials` | Name of the pre-existing credentials Secret |
 | `vault.organizationId` | string | `""` | **Required.** ID of the Vaultwarden organization to read. A namespace gets only the collection that has its name |
+| `vault.ca.configMap` | string | `""` | ConfigMap with the certificate authority (PEM) of your Vaultwarden, if it isn't a public one |
+| `vault.ca.key` | string | `ca.crt` | Key in that ConfigMap |
+| `vault.allowHttp` | bool | `false` | Allow a `VAULTWARDEN_URL` with `http://`. The login then travels unencrypted |
 | `vault.cacheRefreshInterval` | string | `""` | Background vault re-sync interval (operator default `1m`) |
 | `vault.cacheMaxAge` | string | `""` | Age from which on the operator's copy of the vault is no longer used (operator default `5m`) |
 | `vault.minRefreshInterval` | string | `""` | Cooldown between on-demand re-syncs (operator default `30s`) |

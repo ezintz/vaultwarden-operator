@@ -10,20 +10,24 @@ pub mod auth;
 pub mod collections;
 pub mod cose;
 pub mod crypto;
+mod login;
+mod server;
 pub mod sync;
 
 use std::{sync::Arc, time::Duration};
 
-use reqwest::Client as HttpClient;
 use thiserror::Error;
 use tokio::sync::RwLock;
 use tokio::time::{self, Instant};
 use tracing::{debug, info, warn};
 
 use crate::metrics::Metrics;
-use auth::{authenticate, refresh_token, AuthError};
+use auth::{refresh_token, AuthError};
 use collections::Snapshot;
 use crypto::VaultKey;
+use login::Account;
+pub use login::{api_key, CredentialSource, Credentials, Login};
+pub use server::Server;
 pub use sync::SecretSource;
 use sync::{fetch_sync, LookupError, SyncError, SyncResponse};
 
@@ -34,6 +38,10 @@ const MIN_TOKEN_REFRESH_INTERVAL: Duration = Duration::from_secs(10);
 /// revoked password doesn't look like an attack to Vaultwarden or a proxy in front of it.
 const MIN_AUTH_BACKOFF: Duration = Duration::from_secs(30);
 const MAX_AUTH_BACKOFF: Duration = Duration::from_secs(300);
+
+/// How often the credentials are read again while the first login is refused.
+const REFUSED_CHECK_INTERVAL: Duration =
+    Duration::from_millis(if cfg!(test) { 100 } else { 10_000 });
 
 #[derive(Debug, Error)]
 pub enum VaultError {
@@ -114,35 +122,19 @@ struct CachedVault {
 #[derive(Clone)]
 pub struct VaultClient {
     inner: Arc<RwLock<Session>>,
-    http: HttpClient,
-    base_url: String,
+    server: Server,
     /// Id of the only organization that is read.
     organization: String,
-    email: String,
-    password: String,
-    client_id: Option<String>,
-    client_secret: Option<String>,
-    device_id: String,
+    account: Arc<Account>,
     /// Serializes on-demand refreshes triggered by cache misses, so a batch of
     /// reconciles failing at once collapses into a single re-sync.
     refresh_lock: Arc<tokio::sync::Mutex<()>>,
     /// Serializes renewing the session. Never held while waiting for `refresh_lock`.
     token_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Limits how many reconciles decrypt at the same time.
+    readers: Arc<tokio::sync::Semaphore>,
     cache: CachePolicy,
     metrics: Arc<Metrics>,
-}
-
-/// How to log in to Vaultwarden.
-#[derive(Clone)]
-pub struct Login {
-    pub email: String,
-    pub password: String,
-    /// API key. Used instead of the password grant when both parts are set.
-    pub client_id: Option<String>,
-    pub client_secret: Option<String>,
-    /// Vaultwarden sees each ID as a separate device, and sends an email about new ones, so
-    /// this must stay the same across restarts.
-    pub device_id: String,
 }
 
 impl VaultClient {
@@ -150,38 +142,14 @@ impl VaultClient {
     ///
     /// Runs the full auth flow immediately; returns an error if auth fails.
     pub async fn new(
-        base_url: impl Into<String>,
+        server: Server,
         organization: String,
-        login: Login,
+        account: Arc<Account>,
         cache: CachePolicy,
         metrics: Arc<Metrics>,
     ) -> Result<Self, VaultError> {
-        let http = HttpClient::builder()
-            .timeout(Duration::from_secs(30))
-            .build()
-            .expect("reqwest client build");
-
-        let base_url = base_url.into().trim_end_matches('/').to_string();
-        let Login {
-            email,
-            password,
-            client_id,
-            client_secret,
-            device_id,
-        } = login;
-
-        let (access_token, refresh_tok, expires_in, sym_key) = authenticate(
-            &http,
-            &base_url,
-            &email,
-            &password,
-            client_id.as_deref(),
-            client_secret.as_deref(),
-            &device_id,
-        )
-        .await?;
-
-        let token_expires_at = Instant::now() + Duration::from_secs(expires_in);
+        let (access_token, refresh_tok, expires_in, sym_key) = account.log_in(&server).await?;
+        let token_expires_at = Instant::now() + lifetime(expires_in);
 
         let client = Self {
             inner: Arc::new(RwLock::new(Session {
@@ -194,16 +162,12 @@ impl VaultClient {
                 last_refresh_at: Instant::now(),
                 last_attempt_at: Instant::now(),
             })),
-            http,
-            base_url,
+            server,
             organization,
-            email,
-            password,
-            client_id,
-            client_secret,
-            device_id,
+            account,
             refresh_lock: Arc::new(tokio::sync::Mutex::new(())),
             token_lock: Arc::new(tokio::sync::Mutex::new(())),
+            readers: Arc::new(tokio::sync::Semaphore::new(2)),
             cache,
             metrics,
         };
@@ -248,6 +212,9 @@ impl VaultClient {
         namespace: &str,
         requests: &[SecretRequest],
     ) -> Result<Vec<String>, VaultError> {
+        // Taken before the copy, which could become too old while waiting.
+        let permit = self.readers.clone().acquire_owned().await;
+        let permit = permit.expect("is never closed");
         let vault = {
             let session = self.inner.read().await;
             let copy = session.vault.as_ref().ok_or(VaultError::NotAMember)?;
@@ -256,7 +223,15 @@ impl VaultClient {
             }
             copy.vault.clone()
         };
-        Ok(vault.read(namespace, requests)?)
+        // Off the async workers, because decrypting a large collection takes a while, and not
+        // many at once, because it takes memory.
+        let (namespace, requests) = (namespace.to_string(), requests.to_vec());
+        let values = tokio::task::spawn_blocking(move || {
+            // Goes on when the reconcile is cancelled, so the permit has to stay with it.
+            let _permit = permit;
+            vault.read(&namespace, &requests)
+        });
+        Ok(values.await.expect("reading an entry does not panic")?)
     }
 
     /// Refresh the vault cache on demand if the cooldown since the last refresh
@@ -329,6 +304,8 @@ impl VaultClient {
         let mut sync_resp = self.sync_as_member().await?;
         if self.user_key_changed(&sync_resp).await {
             info!("the account's encryption key changed; logging in again");
+            // The key derivation needs memory of its own.
+            drop(sync_resp);
             {
                 let _guard = self.token_lock.lock().await;
                 self.re_authenticate().await?;
@@ -339,7 +316,11 @@ impl VaultClient {
 
         let sym_key = self.inner.read().await.sym_key.clone();
         let profile_key = sync_resp.profile.key.clone();
-        let vault = match Snapshot::new(sync_resp, &sym_key, &self.organization) {
+        let organization = self.organization.clone();
+        // Off the async workers, as in `read_json`.
+        let vault =
+            tokio::task::spawn_blocking(move || Snapshot::new(sync_resp, &sym_key, &organization));
+        let vault = match vault.await.expect("reading the vault does not panic") {
             Ok(vault) => vault,
             Err(e) => {
                 // The key may have changed between the login and the sync. No account has an
@@ -391,12 +372,12 @@ impl VaultClient {
     /// Fetch the vault, renewing the session once if the server rejects the token.
     async fn sync_or_reauth(&self) -> Result<SyncResponse, VaultError> {
         let access_token = self.inner.read().await.access_token.clone();
-        match fetch_sync(&self.http, &self.base_url, &access_token).await {
+        match fetch_sync(&self.server.http, &self.server.base_url, &access_token).await {
             Err(SyncError::Unauthorized) => {
                 warn!("401 during sync; refreshing token");
                 self.renew_rejected_token(&access_token).await?;
                 let access_token = self.inner.read().await.access_token.clone();
-                Ok(fetch_sync(&self.http, &self.base_url, &access_token).await?)
+                Ok(fetch_sync(&self.server.http, &self.server.base_url, &access_token).await?)
             }
             other => Ok(other?),
         }
@@ -431,7 +412,12 @@ impl VaultClient {
                 }
             }
 
-            if let Err(e) = self.ensure_valid_token().await {
+            let renewed = {
+                // A login derives a key, which needs memory that a vault being read may take.
+                let _guard = self.refresh_lock.lock().await;
+                self.ensure_valid_token().await
+            };
+            if let Err(e) = renewed {
                 warn!(err = %e, ?backoff, "background token refresh failed; backing off");
                 tokio::select! {
                     _ = time::sleep(backoff) => {}
@@ -502,14 +488,14 @@ impl VaultClient {
     async fn do_refresh_or_reauth(&self) -> Result<(), VaultError> {
         let current_rt = self.inner.read().await.refresh_token.clone();
 
-        match refresh_token(&self.http, &self.base_url, &current_rt).await {
+        match refresh_token(&self.server.http, &self.server.base_url, &current_rt).await {
             Ok((new_at, new_rt, expires_in)) => {
                 let mut session = self.inner.write().await;
                 session.access_token = new_at;
                 if let Some(rt) = new_rt {
                     session.refresh_token = rt;
                 }
-                session.token_expires_at = Instant::now() + Duration::from_secs(expires_in);
+                session.token_expires_at = Instant::now() + lifetime(expires_in);
                 debug!("token refreshed via refresh_token grant");
                 Ok(())
             }
@@ -522,21 +508,13 @@ impl VaultClient {
 
     /// The caller must hold `token_lock`.
     async fn re_authenticate(&self) -> Result<(), VaultError> {
-        let (access_token, refresh_tok, expires_in, sym_key) = authenticate(
-            &self.http,
-            &self.base_url,
-            &self.email,
-            &self.password,
-            self.client_id.as_deref(),
-            self.client_secret.as_deref(),
-            &self.device_id,
-        )
-        .await?;
+        let (access_token, refresh_tok, expires_in, sym_key) =
+            self.account.log_in(&self.server).await?;
 
         let mut session = self.inner.write().await;
         session.access_token = access_token;
         session.refresh_token = refresh_tok;
-        session.token_expires_at = Instant::now() + Duration::from_secs(expires_in);
+        session.token_expires_at = Instant::now() + lifetime(expires_in);
         session.sym_key = sym_key;
         session.profile_key = None;
         info!("re-authentication successful");
@@ -544,63 +522,58 @@ impl VaultClient {
     }
 }
 
-/// Walk `std::error::Error::source()` and return the full error chain as a single string.
-///
-/// This produces a message like `"outer: ... -> inner: ... -> root cause"` that contains
-/// the reqwest source (dns error, connect error, TLS error, etc.) which Display alone hides.
-fn error_chain(e: &dyn std::error::Error) -> String {
-    let mut out = e.to_string();
-    let mut src = e.source();
-    while let Some(s) = src {
-        out.push_str(&format!(" -> {s}"));
-        src = s.source();
-    }
-    out
+/// How long a token is used. The server could name a time that no clock can hold.
+fn lifetime(expires_in: u64) -> Duration {
+    Duration::from_secs(expires_in.min(24 * 3600))
 }
 
-/// Initialize a `VaultClient` with up to 3 retry attempts using quadratic backoff.
-///
-/// Mirrors `InitializeAPIClient` from Go's `init.go`.
+/// Log in and read the vault for the first time. Gives up after three errors, but waits as long
+/// as it takes after a refused login: exiting would only offer the same password again at the
+/// next start.
 pub async fn initialize_vault_client(
-    base_url: &str,
+    server: Server,
     organization: &str,
     login: Login,
     cache: CachePolicy,
     metrics: Arc<Metrics>,
 ) -> Result<VaultClient, VaultError> {
     info!("initializing Vaultwarden client...");
-    let max_retries = 3usize;
+    let max_retries = 3u64;
+    let account = Arc::new(Account::new(login));
 
-    for attempt in 1..=max_retries {
-        if attempt > 1 {
-            let backoff = Duration::from_secs((attempt * attempt * 5) as u64);
-            info!(attempt, max_retries, ?backoff, "retrying vault client init");
-            time::sleep(backoff).await;
-        }
-
-        match VaultClient::new(
-            base_url,
+    let mut attempt = 1;
+    loop {
+        let result = VaultClient::new(
+            server.clone(),
             organization.to_string(),
-            login.clone(),
+            account.clone(),
             cache,
             metrics.clone(),
         )
-        .await
-        {
+        .await;
+        let backoff = match result {
             Ok(client) => {
                 info!("Vaultwarden client initialized successfully");
                 return Ok(client);
             }
+            Err(VaultError::Auth(AuthError::RefusedBefore | AuthError::RateLimited)) => {
+                REFUSED_CHECK_INTERVAL
+            }
+            Err(VaultError::Auth(e)) if e.is_refusal() => {
+                warn!(err = %e, "login refused; waiting for other credentials, or to try again");
+                REFUSED_CHECK_INTERVAL
+            }
             Err(e) => {
-                warn!(attempt, err = %error_chain(&e), "vault client init attempt failed");
+                warn!(attempt, err = %e, "vault client init attempt failed");
                 if attempt == max_retries {
                     return Err(e);
                 }
+                attempt += 1;
+                Duration::from_secs(attempt * attempt * 5)
             }
-        }
+        };
+        time::sleep(backoff).await;
     }
-
-    unreachable!()
 }
 
 #[cfg(test)]
@@ -620,6 +593,12 @@ mod tests {
         /// Answers every request with status 500.
         down: AtomicBool,
         no_login: AtomicBool,
+        /// Answers every login and token renewal with status 400, as after a changed password.
+        refuses: AtomicBool,
+        /// Answers every login and token renewal with status 429.
+        limits: AtomicBool,
+        /// Lifetime of a token; 0 for the usual two hours.
+        expires_in: std::sync::atomic::AtomicU64,
         /// The account is no longer in the organization.
         removed: AtomicBool,
         devices: std::sync::Mutex<std::collections::BTreeSet<String>>,
@@ -632,20 +611,32 @@ mod tests {
             } else {
                 (testing::CBC_HMAC, "old")
             };
-            let master_key =
-                crypto::make_master_key("pw", "u@example.com", crypto::KDF_PBKDF2, 1, None, None)
-                    .unwrap();
+            let master_key = crypto::make_master_key(
+                "pw",
+                "u@example.com",
+                crypto::KDF_PBKDF2,
+                5000,
+                None,
+                None,
+            )
+            .unwrap();
             let wrapped_key = testing::cipher_string(&testing::encrypt(
                 testing::header(testing::CBC_HMAC, 0, testing::LEGACY_KEY),
                 &crypto::stretch_key(&master_key).unwrap().into(),
                 &testing::pad(&testing::key_bytes(alg, 1), 120),
             ));
             match path {
-                "/identity/accounts/prelogin" => serde_json::json!({"kdf": 0, "kdfIterations": 1}),
+                "/identity/accounts/prelogin" => {
+                    serde_json::json!({"kdf": 0, "kdfIterations": 5000})
+                }
                 "/identity/connect/token" => {
+                    let expires_in = match self.expires_in.load(Ordering::SeqCst) {
+                        0 => 7200,
+                        other => other,
+                    };
                     self.logins.fetch_add(1, Ordering::SeqCst);
                     serde_json::json!({"access_token": "t", "refresh_token": "r",
-                                       "expires_in": 7200, "Key": wrapped_key})
+                                       "expires_in": expires_in, "Key": wrapped_key})
                 }
                 "/api/sync" => {
                     let mut sync = sync_as(
@@ -696,6 +687,18 @@ mod tests {
                         || path.starts_with("/identity") && self.no_login.load(Ordering::SeqCst)
                     {
                         true => "500 Down",
+                        false
+                            if path == "/identity/connect/token"
+                                && self.limits.load(Ordering::SeqCst) =>
+                        {
+                            "429 Too Many Requests"
+                        }
+                        false
+                            if path == "/identity/connect/token"
+                                && self.refuses.load(Ordering::SeqCst) =>
+                        {
+                            "400 Refused"
+                        }
                         false => "200 OK",
                     };
                     let response = format!(
@@ -711,19 +714,31 @@ mod tests {
     }
 
     async fn connect(server: &Arc<FakeServer>, min_refresh_interval: Duration) -> VaultClient {
-        // main.rs installs it for the real process. Another test may have done so already.
-        #[allow(deprecated)]
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let credentials = CredentialSource::Fixed(Credentials {
+            password: "pw".into(),
+            api_key: None,
+        });
+        connect_with(server, min_refresh_interval, credentials).await
+    }
+
+    fn login(credentials: CredentialSource) -> Login {
+        Login {
+            email: "u@example.com".into(),
+            credentials,
+            device_id: "device".into(),
+        }
+    }
+
+    async fn connect_with(
+        server: &Arc<FakeServer>,
+        min_refresh_interval: Duration,
+        credentials: CredentialSource,
+    ) -> VaultClient {
+        server::tests::install_crypto();
         VaultClient::new(
-            server.clone().serve().await,
+            Server::new(&server.clone().serve().await, true, None).unwrap(),
             ORG.into(),
-            Login {
-                email: "u@example.com".into(),
-                password: "pw".into(),
-                client_id: None,
-                client_secret: None,
-                device_id: "device".into(),
-            },
+            Arc::new(Account::new(login(credentials))),
             CachePolicy {
                 min_refresh_interval,
                 max_age: Duration::from_secs(3600),
@@ -906,5 +921,116 @@ mod tests {
         assert!(client.refresh_vault_cache().await.is_err());
         client.refresh_vault_cache().await.unwrap();
         assert_eq!(read(&client).await.unwrap(), "new");
+    }
+
+    #[tokio::test]
+    async fn a_server_that_limits_logins_gets_a_pause() {
+        let server = Arc::new(FakeServer::default());
+        // Every refresh of the vault has to renew the token.
+        server.expires_in.store(1, Ordering::SeqCst);
+        let client = connect(&server, Duration::ZERO).await;
+        server.limits.store(true, Ordering::SeqCst);
+        let limited = |e: &VaultError| matches!(e, VaultError::Auth(AuthError::RateLimited));
+
+        let before = server.logins.load(Ordering::SeqCst);
+        assert!(limited(&client.refresh_vault_cache().await.unwrap_err()));
+        // One to renew the token, one with the password.
+        assert_eq!(server.logins.load(Ordering::SeqCst), before + 2);
+        assert!(limited(&client.refresh_vault_cache().await.unwrap_err()));
+        assert_eq!(server.logins.load(Ordering::SeqCst), before + 3);
+    }
+
+    #[tokio::test]
+    async fn a_refused_password_is_not_offered_again_but_a_changed_one_is() {
+        let directory = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir(&directory).unwrap();
+        let file = directory.join("VAULTWARDEN_PASSWORD");
+        std::fs::write(&file, "pw").unwrap();
+        let server = Arc::new(FakeServer::default());
+        // Every refresh of the vault has to renew the token.
+        server.expires_in.store(1, Ordering::SeqCst);
+        let source = CredentialSource::Directory(directory.clone());
+        let client = connect_with(&server, Duration::ZERO, source).await;
+
+        server.refuses.store(true, Ordering::SeqCst);
+        std::fs::write(&file, "wrong").unwrap();
+        let logins = |s: &FakeServer| s.logins.load(Ordering::SeqCst);
+        let before = logins(&server);
+        let err = client.refresh_vault_cache().await.unwrap_err();
+        assert!(matches!(err, VaultError::Auth(AuthError::Refused)), "{err}");
+        // One to renew the token, one with the password.
+        assert_eq!(logins(&server), before + 2);
+        let err = client.refresh_vault_cache().await.unwrap_err();
+        assert!(
+            matches!(err, VaultError::Auth(AuthError::RefusedBefore)),
+            "{err}"
+        );
+        assert_eq!(logins(&server), before + 3);
+
+        std::fs::write(&file, "pw").unwrap();
+        let err = client.refresh_vault_cache().await.unwrap_err();
+        assert!(matches!(err, VaultError::Auth(AuthError::Refused)), "{err}");
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_absurd_token_lifetime_does_not_stop_the_operator() {
+        let server = Arc::new(FakeServer::default());
+        server.expires_in.store(u64::MAX, Ordering::SeqCst);
+        let client = connect(&server, Duration::ZERO).await;
+        client.re_authenticate().await.unwrap();
+        assert_eq!(read(&client).await.unwrap(), "old");
+    }
+
+    #[tokio::test]
+    async fn a_wrong_password_next_to_an_api_key_counts_as_refused() {
+        let server = Arc::new(FakeServer::default());
+        let url = server.clone().serve().await;
+        server::tests::install_crypto();
+        let account = Account::new(login(CredentialSource::Fixed(Credentials {
+            password: "wrong".into(),
+            api_key: Some(("user.1".into(), "secret".into())),
+        })));
+        let connection = Server::new(&url, true, None).unwrap();
+        let err = account.log_in(&connection).await.err().unwrap();
+        assert!(matches!(err, AuthError::WrongPassword(_)), "{err}");
+        let err = account.log_in(&connection).await.err().unwrap();
+        assert!(matches!(err, AuthError::RefusedBefore), "{err}");
+        assert_eq!(server.logins.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_refused_login_at_startup_is_waited_out() {
+        let server = Arc::new(FakeServer::default());
+        server.refuses.store(true, Ordering::SeqCst);
+        let url = server.clone().serve().await;
+        server::tests::install_crypto();
+        let directory = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir(&directory).unwrap();
+        let file = directory.join("VAULTWARDEN_PASSWORD");
+        std::fs::write(&file, "old").unwrap();
+
+        let start = initialize_vault_client(
+            Server::new(&url, true, None).unwrap(),
+            ORG,
+            login(CredentialSource::Directory(directory.clone())),
+            CachePolicy {
+                min_refresh_interval: Duration::ZERO,
+                max_age: Duration::from_secs(3600),
+            },
+            Arc::new(Metrics::default()),
+        );
+        tokio::pin!(start);
+        // Many checks, and far shorter than the pause.
+        let result = time::timeout(Duration::from_secs(3), &mut start).await;
+        assert!(result.is_err(), "gave up");
+        assert_eq!(server.logins.load(Ordering::SeqCst), 1);
+
+        server.refuses.store(false, Ordering::SeqCst);
+        std::fs::write(&file, "pw").unwrap();
+        let client = time::timeout(Duration::from_secs(10), start).await;
+        assert!(client.expect("still waits").is_ok());
+        assert_eq!(server.logins.load(Ordering::SeqCst), 2);
+        std::fs::remove_dir_all(directory).unwrap();
     }
 }

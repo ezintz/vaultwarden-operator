@@ -8,20 +8,21 @@
 //! Unlike the Go version, names match exactly and every value has one explicit source.
 
 use reqwest::Client as HttpClient;
+use serde::de::{SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
+use serde_json::value::RawValue;
 use thiserror::Error;
 use tracing::warn;
 
 use super::cose::{decrypt_blob, is_blob, BlobTypeData};
 use super::crypto::{decrypt_cipher_key, decrypt_str, CryptoError, VaultKey};
+use super::server::{read_json, HttpError, LARGEST_VAULT};
 use crate::crd::SecretField;
 
 #[derive(Debug, Error)]
 pub enum SyncError {
-    #[error("HTTP error: {0}")]
-    Http(#[from] reqwest::Error),
-    #[error("server returned {status}: {body}")]
-    Server { status: u16, body: String },
+    #[error("{0}")]
+    Http(#[from] HttpError),
     #[error("crypto error: {0}")]
     Crypto(#[from] CryptoError),
     #[error("unauthorized (401); caller should refresh and retry")]
@@ -47,28 +48,101 @@ where
     Ok(Option::<T>::deserialize(d)?.unwrap_or_default())
 }
 
-/// Deserialize the cipher list one cipher at a time, so a single cipher with a shape we
-/// don't understand is skipped (with a warning) instead of failing the entire sync and,
-/// at startup, crash-looping the operator.
+/// Largest entry, in bytes. A value that fills a Kubernetes Secret, encrypted and sent twice as
+/// Vaultwarden does, still fits.
+const LARGEST_ENTRY: usize = 4 << 20;
+/// Most collections, and most entries. An entry of 20 bytes takes over 400 in memory.
+const MOST_ELEMENTS: usize = 50_000;
+
+/// Deserialize a list one element at a time, so a single one with a shape we don't understand
+/// is skipped (with a warning) instead of failing the entire sync and, at startup,
+/// crash-looping the operator.
 fn lenient_list<'de, D, T>(d: D) -> Result<Vec<T>, D::Error>
 where
     D: Deserializer<'de>,
     T: serde::de::DeserializeOwned,
 {
-    let raw: Vec<serde_json::Value> = null_as_default(d)?;
-    let mut out = Vec::with_capacity(raw.len());
-    for value in raw {
-        let id = value
-            .get("id")
-            .and_then(|v| v.as_str())
-            .unwrap_or("<unknown>")
-            .to_owned();
-        match serde_json::from_value::<T>(value) {
-            Ok(one) => out.push(one),
-            Err(e) => warn!(%id, err = %e, "cannot parse part of the vault; leaving it out"),
+    struct List<T>(std::marker::PhantomData<T>);
+
+    impl<'de, T: serde::de::DeserializeOwned> Visitor<'de> for List<T> {
+        type Value = Vec<T>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a list or null")
+        }
+
+        fn visit_unit<E>(self) -> Result<Vec<T>, E> {
+            Ok(Vec::new())
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Vec<T>, A::Error> {
+            let mut out = Vec::new();
+            let mut skipped = Skipped::default();
+            while let Some(raw) = seq.next_element::<Box<RawValue>>()? {
+                let raw = raw.get();
+                if raw.len() > LARGEST_ENTRY {
+                    skipped.add(&id_of(raw), "larger than 4 MiB");
+                } else if let Ok(one) = serde_json::from_str(raw) {
+                    out.push(one);
+                } else {
+                    // The parser's message could quote the element.
+                    skipped.add(&id_of(raw), "unexpected form");
+                }
+                if out.len() + skipped.count > MOST_ELEMENTS {
+                    return Err(serde::de::Error::custom("too many elements"));
+                }
+            }
+            skipped.warn("parts of the vault are left out");
+            Ok(out)
         }
     }
-    Ok(out)
+
+    d.deserialize_any(List(std::marker::PhantomData))
+}
+
+fn id_of(raw: &str) -> String {
+    #[derive(Deserialize)]
+    struct Id {
+        id: String,
+    }
+    serde_json::from_str(raw).map_or_else(|_| String::new(), |Id { id }| id)
+}
+
+/// An ID as it may appear in the log: the server could send any text in its place.
+pub fn shown_id(id: &str) -> String {
+    uuid::Uuid::parse_str(id).map_or_else(|_| "<invalid>".into(), |id| id.to_string())
+}
+
+/// What was left out of a list. It becomes one log line, however long the list is.
+#[derive(Default)]
+pub struct Skipped {
+    pub count: usize,
+    first: Vec<String>,
+}
+
+impl Skipped {
+    pub fn add(&mut self, id: &str, why: impl std::fmt::Display) {
+        self.count += 1;
+        if self.first.len() < 10 {
+            self.first.push(format!("{}: {why}", shown_id(id)));
+        }
+    }
+
+    pub fn warn(&self, message: &str) {
+        if self.count > 0 {
+            warn!(count = self.count, first = %self.first.join(", "), "{message}");
+        }
+    }
+}
+
+/// Keep `data` only if it is text. In entries without "V2 encryption" it repeats the whole
+/// entry, which would double the memory for the vault.
+fn only_text<'de, D: Deserializer<'de>>(d: D) -> Result<serde_json::Value, D::Error> {
+    let raw = Box::<RawValue>::deserialize(d)?;
+    if !raw.get().starts_with('"') {
+        return Ok(serde_json::Value::Null);
+    }
+    serde_json::from_str(raw.get()).map_err(serde::de::Error::custom)
 }
 
 /// Full response from `GET /api/sync`.
@@ -144,7 +218,7 @@ pub struct SyncCipher {
     pub key: Option<String>,
     /// For blob-encrypted items ("V2 encryption") a JSON string with the whole item, while
     /// the fields below are null. For others anything the server likes, such as an object.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "only_text")]
     pub data: serde_json::Value,
     pub notes: Option<String>,
     pub login: Option<SyncLogin>,
@@ -249,6 +323,8 @@ pub enum LookupError {
     NoValue(String),
     #[error("secret {name:?} has no {field} set")]
     FieldEmpty { name: String, field: SecretField },
+    #[error("the values are larger than the 1 MiB that a Kubernetes Secret can hold")]
+    TooLarge,
     #[error("{count} items in the collection are named {name:?}; rename them")]
     ItemAmbiguous { name: String, count: usize },
     #[error("secret {name:?} has no custom field {field:?} (names are case-sensitive)")]
@@ -298,19 +374,14 @@ pub async fn fetch_sync(
         .get(format!("{base_url}/api/sync"))
         .bearer_auth(access_token)
         .send()
-        .await?;
+        .await
+        .map_err(HttpError::from)?;
 
     if resp.status().as_u16() == 401 {
         return Err(SyncError::Unauthorized);
     }
 
-    if !resp.status().is_success() {
-        let status = resp.status().as_u16();
-        let body = resp.text().await.unwrap_or_default();
-        return Err(SyncError::Server { status, body });
-    }
-
-    Ok(resp.json::<SyncResponse>().await?)
+    Ok(read_json(resp, LARGEST_VAULT).await?)
 }
 
 /// Decrypt an item that is one encrypted document instead of separate encrypted fields.
@@ -1085,5 +1156,57 @@ pub mod tests {
         assert!(all
             .read("my-app", &[request("db-login", SecretField::Password)])
             .is_err());
+    }
+
+    #[test]
+    fn an_oversized_entry_is_left_out_and_the_others_stay() {
+        let entry = |id: &str, notes: usize| {
+            serde_json::json!({"id": id, "type": 1, "notes": "x".repeat(notes)}).to_string()
+        };
+        let sync = format!(
+            r#"{{"profile": {{"id": "p", "email": "e", "key": "k"}}, "ciphers": [{}, {}]}}"#,
+            entry("large", LARGEST_ENTRY),
+            entry("small", LARGEST_ENTRY - 100),
+        );
+        let sync: SyncResponse = serde_json::from_str(&sync).unwrap();
+        let ids: Vec<_> = sync.ciphers.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids, ["small"]);
+    }
+
+    #[test]
+    fn only_encrypted_data_is_kept_in_memory() {
+        let data = |data: &str| {
+            let cipher = format!(r#"{{"id": "i", "type": 1, "data": {data}}}"#);
+            serde_json::from_str::<SyncCipher>(&cipher).unwrap().data
+        };
+        assert_eq!(data(r#""blob""#), "blob");
+        for other in [r#"{"password": "2.x"}"#, "null", "[1]"] {
+            assert!(data(other).is_null(), "{other}");
+        }
+    }
+
+    #[test]
+    fn a_list_with_too_many_elements_is_refused() {
+        let list = |n: usize| {
+            let ciphers = vec![r#"{"id":"","type":1}"#; n].join(",");
+            let profile = r#"{"id": "p", "email": "e", "key": "k"}"#;
+            serde_json::from_str::<SyncResponse>(&format!(
+                r#"{{"profile": {profile}, "ciphers": [{ciphers}]}}"#
+            ))
+        };
+        assert_eq!(list(MOST_ELEMENTS).unwrap().ciphers.len(), MOST_ELEMENTS);
+        assert!(list(MOST_ELEMENTS + 1).is_err());
+    }
+
+    #[test]
+    fn the_log_shows_only_real_ids_and_not_many() {
+        let mut skipped = Skipped::default();
+        for _ in 0..1000 {
+            skipped.add("hunter2\nFAKE LINE", "why");
+        }
+        assert_eq!(skipped.count, 1000);
+        assert_eq!(skipped.first, vec!["<invalid>: why"; 10]);
+        let id = "11111111-1111-4111-8111-111111111111";
+        assert_eq!(shown_id(id), id);
     }
 }

@@ -49,25 +49,9 @@ spec:
                 secretKeyRef:
                   name: vaultwarden-operator-credentials
                   key: VAULTWARDEN_EMAIL
-            - name: VAULTWARDEN_PASSWORD
-              valueFrom:
-                secretKeyRef:
-                  name: vaultwarden-operator-credentials
-                  key: VAULTWARDEN_PASSWORD
-            # Optional: API key auth (bypasses 2FA). Used automatically when
-            # both keys exist in the credentials Secret.
-            - name: VAULTWARDEN_CLIENT_ID
-              valueFrom:
-                secretKeyRef:
-                  name: vaultwarden-operator-credentials
-                  key: VAULTWARDEN_CLIENT_ID
-                  optional: true
-            - name: VAULTWARDEN_CLIENT_SECRET
-              valueFrom:
-                secretKeyRef:
-                  name: vaultwarden-operator-credentials
-                  key: VAULTWARDEN_CLIENT_SECRET
-                  optional: true
+            # The password and the optional API key are read from here for every login.
+            - name: VAULTWARDEN_CREDENTIALS_DIR
+              value: /etc/vaultwarden/credentials
             - name: RUST_LOG
               value: "info"
             # Optional: override the vault cache refresh intervals (defaults: 1m / 5m / 30s)
@@ -109,7 +93,14 @@ spec:
           volumeMounts:
             - mountPath: /tmp
               name: tmp
+            - mountPath: /etc/vaultwarden/credentials
+              name: credentials
+              readOnly: true
       volumes:
         - name: tmp
           emptyDir: {}
+        - name: credentials
+          secret:
+            secretName: vaultwarden-operator-credentials
+            defaultMode: 0440
       terminationGracePeriodSeconds: 10

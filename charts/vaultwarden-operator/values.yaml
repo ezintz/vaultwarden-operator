@@ -45,6 +45,15 @@ vault:
   # -- (required) ID of the Vaultwarden organization to read. A namespace gets the
   # entries of the collection that has exactly its name, and nothing else.
   organizationId: ""
+  ca:
+    # -- ConfigMap with the certificate authority (PEM) of your Vaultwarden, if it isn't
+    # a public one. Then no other authority is trusted.
+    configMap: ""
+    # -- Key in that ConfigMap.
+    key: ca.crt
+  # -- Allow a VAULTWARDEN_URL with http://. Everyone between the operator and
+  # Vaultwarden can then read the login and change the answers.
+  allowHttp: false
   # -- How often the operator re-syncs the entire vault from Vaultwarden in the
   # background (Go-style duration string, e.g. "1m", "1h"). Independent of each
   # VaultwardenSecret's own spec.syncInterval, which only controls how often the

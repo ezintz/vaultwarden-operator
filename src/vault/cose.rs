@@ -62,9 +62,8 @@ impl Algorithm {
             Some(RegisteredLabelWithPrivate::PrivateUse(ALG_AES_256_CBC_HMAC_SHA256)) => {
                 Ok(Self::Aes256CbcHmac)
             }
-            other => Err(CryptoError::Cose(format!(
-                "unsupported algorithm {other:?}"
-            ))),
+            // The header can hold any text, so neither message below repeats it.
+            _ => Err(CryptoError::Cose("unsupported algorithm".into())),
         }
     }
 }
@@ -90,9 +89,7 @@ impl ContentType {
                 "application/x.bitwarden.utf8-padded" => Ok(Self::Text),
                 "application/x.bitwarden.cbor-padded" => Ok(Self::Cbor),
                 "application/x.bitwarden.legacy-key" => Ok(Self::LegacyKey),
-                other => Err(CryptoError::Cose(format!(
-                    "unsupported content type {other:?}"
-                ))),
+                _ => Err(CryptoError::Cose("unsupported content type".into())),
             },
             Some(RegisteredLabel::Assigned(iana::CoapContentFormat::CoseKey)) => Ok(Self::CoseKey),
             Some(RegisteredLabel::Assigned(iana::CoapContentFormat::Pkcs8)) => Ok(Self::Pkcs8),
@@ -160,8 +157,54 @@ pub fn decrypt(message: &[u8], key: &VaultKey) -> Result<(Vec<u8>, ContentType),
 }
 
 fn parse_message(message: &[u8]) -> Result<CoseEncrypt0, CryptoError> {
-    CoseEncrypt0::from_slice(message)
-        .map_err(|e| CryptoError::Cose(format!("invalid COSE message: {e}")))
+    let invalid = || CryptoError::Cose("invalid COSE message".into());
+    if !is_small_but_for_the_end(message) {
+        return Err(invalid());
+    }
+    CoseEncrypt0::from_slice(message).map_err(|_| invalid())
+}
+
+/// Whether a CBOR document has few parts and only its last one, the ciphertext of a message,
+/// is long. The decoder needs up to 32 times the memory for many small parts, and this is
+/// checked before anything has proven where the message is from.
+fn is_small_but_for_the_end(mut cbor: &[u8]) -> bool {
+    const MOST_PARTS: usize = 1000;
+    const LONGEST_HEADER: usize = 64 << 10;
+
+    for _ in 0..MOST_PARTS {
+        let Some((&head, rest)) = cbor.split_first() else {
+            return true;
+        };
+        let (kind, info) = (head >> 5, head & 31);
+        let width = match info {
+            24..=27 => 1 << (info - 24),
+            _ => 0,
+        };
+        let Some((number, rest)) = rest.split_at_checked(width) else {
+            return false;
+        };
+        let number = match width {
+            0 => u64::from(info),
+            _ => number.iter().fold(0, |n, b| n << 8 | u64::from(*b)),
+        };
+        // Chunks could add up to a long header. Bitwarden doesn't send them.
+        if matches!(kind, 2 | 3) && info == 31 {
+            return false;
+        }
+        // Bytes and text are followed by as many bytes.
+        let content = match kind {
+            2 | 3 => usize::try_from(number).unwrap_or(usize::MAX),
+            _ => 0,
+        };
+        let Some(rest) = rest.get(content..) else {
+            return false;
+        };
+        if content > LONGEST_HEADER && !rest.is_empty() {
+            return false;
+        }
+        cbor = rest;
+    }
+    cbor.is_empty()
 }
 
 fn decrypt_message(
@@ -370,11 +413,20 @@ pub struct BlobField {
     pub field_type: u8,
 }
 
+/// Decoding can take 32 times the memory. Twice what a Secret can hold, so that its largest
+/// value fits together with the rest of the item.
+const LARGEST_ITEM: usize = 2 << 20;
+
 /// Whether an item's `data` is a blob. Servers also use `data` for other things: older
 /// Vaultwarden versions repeat the item's encrypted fields there.
 pub fn is_blob(data: &str) -> bool {
-    serde_json::from_str::<serde_json::Value>(data)
-        .is_ok_and(|value| value.get("format_version").is_some())
+    #[derive(Deserialize)]
+    struct Probe {
+        format_version: Option<serde::de::IgnoredAny>,
+    }
+    // A struct can also be read from a list.
+    data.trim_start().starts_with('{')
+        && serde_json::from_str::<Probe>(data).is_ok_and(|probe| probe.format_version.is_some())
 }
 
 /// Decrypt the `data` string of a blob-encrypted item.
@@ -385,8 +437,8 @@ pub fn decrypt_blob(data: &str, item_key: &VaultKey) -> Result<ItemBlob, CryptoE
         content: Value,
     }
 
-    let sealed: SealedBlob = serde_json::from_str(data)
-        .map_err(|e| CryptoError::Blob(format!("invalid item data: {e}")))?;
+    let sealed: SealedBlob =
+        serde_json::from_str(data).map_err(|_| CryptoError::Blob("invalid item data".into()))?;
     if sealed.format_version != 1 {
         return Err(CryptoError::Blob(format!(
             "unsupported item format version {}",
@@ -411,14 +463,15 @@ pub fn decrypt_blob(data: &str, item_key: &VaultKey) -> Result<ItemBlob, CryptoE
         return Err(CryptoError::UnexpectedContent(content_type));
     }
 
+    if cbor.len() > LARGEST_ITEM {
+        return Err(CryptoError::Blob("decrypted item is too large".into()));
+    }
+
     // Decoding errors are left out of the messages, as they can quote the decrypted item.
     let versioned: Versioned = ciborium::from_reader(cbor.as_slice())
         .map_err(|_| CryptoError::Blob("decrypted item is not valid CBOR".into()))?;
     if versioned.version != "1" {
-        return Err(CryptoError::Blob(format!(
-            "unsupported item version {:?}",
-            versioned.version
-        )));
+        return Err(CryptoError::Blob("unsupported item version".into()));
     }
     versioned
         .content
@@ -432,7 +485,7 @@ fn check_namespace(header: &Header, label: i64, expected: i64) -> Result<(), Cry
     let value = header.rest.iter().find(|(l, _)| *l == Label::Int(label));
     match value {
         Some((_, value)) if *value != Value::from(expected) => {
-            Err(CryptoError::Cose(format!("unexpected namespace {value:?}")))
+            Err(CryptoError::Cose("unexpected namespace".into()))
         }
         _ => Ok(()),
     }
@@ -798,6 +851,11 @@ mod tests {
             Err(CryptoError::UnexpectedContent(ContentType::Text))
         ));
 
+        let mut large = document();
+        large["content"]["notes"] = json!("x".repeat(LARGEST_ITEM));
+        let err = decrypt_blob(&seal(envelope_header(), &large), &k).unwrap_err();
+        assert!(err.to_string().contains("too large"), "{err}");
+
         let mut newer = document();
         newer["version"] = json!("2");
         let err = decrypt_blob(&seal(envelope_header(), &newer), &k).unwrap_err();
@@ -818,10 +876,69 @@ mod tests {
     }
 
     #[test]
+    fn only_the_ciphertext_of_a_message_can_be_large() {
+        let long = |n: usize| [vec![0x5a], (n as u32).to_be_bytes().to_vec(), vec![0; n]].concat();
+        let message =
+            |header: &[u8], ciphertext: &[u8]| [&[0x83][..], header, &[0xa0], ciphertext].concat();
+        assert!(is_small_but_for_the_end(&message(
+            &long(100),
+            &long(3 << 20)
+        )));
+        assert!(!is_small_but_for_the_end(&message(
+            &long(1 << 20),
+            &long(9)
+        )));
+        assert!(!is_small_but_for_the_end(&message(&[0x80; 5000], &long(9))));
+        let chunks = [&[0x5f][..], &long(100), &[0xff]].concat();
+        assert!(!is_small_but_for_the_end(&message(&chunks, &long(9))));
+        // Longer than the document, also with a length that no address can hold.
+        assert!(!is_small_but_for_the_end(&[0x43, 0]));
+        assert!(!is_small_but_for_the_end(
+            &[[0x5b].as_slice(), &[0xff; 8]].concat()
+        ));
+
+        let real = encrypt(envelope_header(), &key(A256GCM, 9), &vec![0; 1 << 20]);
+        assert!(parse_message(&real).is_ok());
+        // Valid, but with more headers than anyone needs.
+        let with_headers = |count: u16| {
+            let mut message = [&[0x83, 0x40, 0xb9][..], &count.to_be_bytes()].concat();
+            for n in 1000..1000 + count {
+                message.extend([&[0x19][..], &n.to_be_bytes(), &[0]].concat());
+            }
+            message.push(0x40);
+            message
+        };
+        assert!(parse_message(&with_headers(10)).is_ok());
+        assert!(parse_message(&with_headers(5000)).is_err());
+    }
+
+    #[test]
     fn only_versioned_json_is_a_blob() {
         assert!(!is_blob(""));
         assert!(!is_blob("null"));
         assert!(!is_blob(r#"{"username":"2.a|b|c"}"#));
+        assert!(!is_blob("[1]"));
         assert!(is_blob(r#"{"format_version":2}"#));
+    }
+
+    #[test]
+    fn no_error_repeats_a_header() {
+        let mut algorithm = header(XAES, 0, "hunter2/x");
+        algorithm.alg = Some(coset::Algorithm::Text("hunter2".into()));
+        let mut content_type = header(XAES, 0, "hunter2/x");
+        content_type.content_type = Some(RegisteredLabel::Text("hunter2/x".into()));
+        let mut namespace = header(XAES, 0, "hunter2/x");
+        namespace.rest = vec![(Label::Int(1), Value::from("hunter2"))];
+
+        for error in [
+            Algorithm::from_cose(algorithm.alg.as_ref()).unwrap_err(),
+            ContentType::from_header(&content_type).unwrap_err(),
+            check_namespace(&namespace, 1, 2).unwrap_err(),
+            decrypt_blob(r#"{"format_version": "hunter2"}"#, &key(XAES, 1))
+                .err()
+                .unwrap(),
+        ] {
+            assert!(!format!("{error} {error:?}").contains("hunter2"), "{error}");
+        }
     }
 }
