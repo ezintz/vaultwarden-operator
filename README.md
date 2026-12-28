@@ -59,7 +59,7 @@ Image and chart have a signed attestation that says from which commit and by whi
 The [GitHub CLI](https://cli.github.com), logged in with any account, checks it:
 
 ```sh
-VERSION=2.0.0-rc.1
+VERSION=2.0.0-rc.2
 gh release download "v$VERSION" --repo ezintz/vaultwarden-operator --pattern digests.txt
 image=$(sed -n 1p digests.txt) chart=$(sed -n 2p digests.txt)
 check() {
