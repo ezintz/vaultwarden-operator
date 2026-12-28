@@ -28,9 +28,11 @@ are present, and the operator logs
 
 ### 2. Install the chart
 
+[Check the download](https://github.com/ezintz/vaultwarden-operator#3-check-the-download) first. That also sets `$chart`,
+which names the chart by digest: a version in a registry can be moved.
+
 ```sh
-helm install vaultwarden-operator oci://ghcr.io/ezintz/charts/vaultwarden-operator \
-  --version 2.0.0 \
+helm install vaultwarden-operator "oci://$chart" \
   --namespace vaultwarden-operator-system \
   --create-namespace \
   --set vault.organizationId=00000000-0000-0000-0000-000000000000  # yours
@@ -38,9 +40,11 @@ helm install vaultwarden-operator oci://ghcr.io/ezintz/charts/vaultwarden-operat
 
 ## Upgrading
 
+From the original operator (1.x), follow [Upgrading to 2.0.0](https://github.com/ezintz/vaultwarden-operator#upgrading-to-200)
+instead: this command alone fails there.
+
 ```sh
-helm upgrade vaultwarden-operator oci://ghcr.io/ezintz/charts/vaultwarden-operator \
-  --version 2.0.0 \
+helm upgrade vaultwarden-operator "oci://$chart" \
   --namespace vaultwarden-operator-system
 ```
 
@@ -50,16 +54,21 @@ prevent accidental deletion of user resources on `helm uninstall`.
 
 Some versions have breaking changes. Read the notes for each one you upgrade past:
 
-- [Upgrading to 1.0.0](https://github.com/jordanruthe/vaultwarden-operator#upgrading-to-100):
+- [Upgrading to 2.0.0](https://github.com/ezintz/vaultwarden-operator#upgrading-to-200), the first version of this fork:
+  one collection per namespace, `https://` required, and more
+- [Upgrading to 1.0.0](https://github.com/ezintz/vaultwarden-operator#upgrading-to-100):
   the `vaultwardenSecret` alias is rejected, `v1alpha1` is deprecated, and Kubernetes 1.25 is required
-- [Upgrading to 0.5.0](https://github.com/jordanruthe/vaultwarden-operator#upgrading-to-050)
+- [Upgrading to 0.5.0](https://github.com/ezintz/vaultwarden-operator#upgrading-to-050)
 
 ## Metrics
 
-The operator serves Prometheus metrics on `/metrics` of the health port. To have Prometheus
-find the pods by annotation:
+The operator serves Prometheus metrics on `/metrics` of the health port. To have Prometheus, here in
+the namespace `monitoring`, find the pods by annotation and reach them:
 
 ```yaml
+networkPolicy:
+  monitoring:
+    - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: monitoring}}
 podAnnotations:
   prometheus.io/scrape: "true"
   prometheus.io/port: "8081"
@@ -112,14 +121,15 @@ kubectl delete crd vaultwardensecrets.secrets.vaultwarden.io
 | `resources.requests.cpu` | string | `50m` | CPU request |
 | `resources.requests.memory` | string | `64Mi` | Memory request |
 | `resources.limits.cpu` | string | `200m` | CPU limit |
-| `resources.limits.memory` | string | `256Mi` | Memory limit |
+| `resources.limits.memory` | string | `512Mi` | Memory limit. A large vault, a login and a large entry need it when they come together |
 | `healthPort` | int | `8081` | Port of the health and metrics server |
 | `livenessProbe.initialDelaySeconds` | int | `15` | Liveness probe initial delay |
 | `livenessProbe.periodSeconds` | int | `20` | Liveness probe period |
 | `readinessProbe.initialDelaySeconds` | int | `5` | Readiness probe initial delay |
 | `readinessProbe.periodSeconds` | int | `10` | Readiness probe period |
 | `networkPolicy.enabled` | bool | `true` | Enable NetworkPolicy |
-| `networkPolicy.ingressPorts` | list | `[]` | Allowed ingress ports; empty means `healthPort` |
+| `networkPolicy.monitoring` | list | `[]` | Who may read the metrics: NetworkPolicy peers; empty means nobody |
+| `networkPolicy.ingressPorts` | list | `[]` | Ports open to them; empty means `healthPort` |
 | `networkPolicy.egressPorts` | list | 53/UDP, 53/TCP, 443/TCP, 6443/TCP | Allowed egress ports |
 | `nodeSelector` | object | `{}` | Node selector |
 | `tolerations` | list | `[]` | Tolerations |

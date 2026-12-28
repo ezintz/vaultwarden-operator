@@ -1,13 +1,113 @@
 # vaultwarden-operator
 
-A Kubernetes operator that syncs secrets from a [Vaultwarden](https://github.com/dani-garcia/vaultwarden) instance (self-hosted Bitwarden) into native Kubernetes `Secret` objects.
+A Kubernetes operator that writes entries of [Vaultwarden](https://github.com/dani-garcia/vaultwarden)
+into native Kubernetes `Secret` objects. Each namespace gets the entries of its own collection and
+nothing else.
 
-Written in Rust using [kube-rs](https://github.com/kube-rs/kube).
+A fork of [jordanruthe/vaultwarden-operator](https://github.com/jordanruthe/vaultwarden-operator), written in
+Rust with [kube-rs](https://github.com/kube-rs/kube). It keeps the resource `VaultwardenSecret` and adds that
+isolation, a strict handling of outages, and limits for what a server can do to the operator. Coming from the
+original, read [Upgrading to 2.0.0](#upgrading-to-200). Not an official project of Vaultwarden or Bitwarden.
 
-> **Vaultwarden 1.38 and newer** needs operator version 0.6.0 or newer; older versions can't log in.
-> Accounts with "V2 encryption", the default for accounts created since Vaultwarden 1.38, are supported.
+Accounts with either encryption work: the older one, and "V2", the default for accounts created since
+Vaultwarden 1.38.
+
+## Quick start
+
+You need Helm and Kubernetes 1.25 or newer. The commands are for `bash`, and use an application
+in an existing namespace `my-app`.
+
+### 1. Vaultwarden
+
+- Make an organization for the cluster, with one collection per namespace. The collection has exactly the
+  namespace's name.
+- Make an account for the operator, with a long random password. Invite it to that organization only, let it
+  view the collections, and confirm it. With two-step login it also needs its API key, from its
+  account settings under *Security*, *Keys*.
+- For this example, put a login called `database` with a password into the collection `my-app`.
+
+### 2. The operator's login
+
+`$ORGANIZATION` is the organization's ID, which is in the address of its page in the web vault. The password
+is in a file, so that it doesn't end up in the shell's history:
+
+```sh
+ORGANIZATION=00000000-0000-0000-0000-000000000000   # yours
+kubectl create namespace vaultwarden-operator-system
+kubectl label namespace vaultwarden-operator-system pod-security.kubernetes.io/enforce=restricted
+kubectl create secret generic vaultwarden-operator-credentials \
+  --namespace vaultwarden-operator-system \
+  --from-literal=VAULTWARDEN_URL=https://vault.example.com \
+  --from-literal=VAULTWARDEN_EMAIL=operator@example.com \
+  --from-file=VAULTWARDEN_PASSWORD=password.txt
+```
+
+To log in with the API key, add `VAULTWARDEN_CLIENT_ID` and `VAULTWARDEN_CLIENT_SECRET` to that Secret. The
+password is still needed to decrypt.
+
+If Vaultwarden's certificate comes from a private authority, the operator needs that authority. Add
+`--set vault.ca.configMap=vault-ca` to the installation below:
+
+```sh
+kubectl create configmap vault-ca --namespace vaultwarden-operator-system --from-file=ca.crt
+```
+
+### 3. Check the download
+
+Image and chart have a signed attestation that says from which commit and by which workflow they were built.
+The [GitHub CLI](https://cli.github.com), logged in with any account, checks it:
+
+```sh
+VERSION=2.0.0
+gh release download "v$VERSION" --repo ezintz/vaultwarden-operator --pattern digests.txt
+image=$(sed -n 1p digests.txt) chart=$(sed -n 2p digests.txt)
+check() {
+  gh attestation verify "oci://$1" --repo ezintz/vaultwarden-operator \
+    --signer-workflow ezintz/vaultwarden-operator/.github/workflows/build.yml \
+    --source-ref "refs/tags/v$VERSION" --deny-self-hosted-runners
+}
+check "$image" && check "$chart" && echo "Both are genuine"
+```
+
+Go on only if it says so. It shows where they come from, not that the code has no mistakes.
+
+### 4. Install
+
+By digest, because a version in a registry can be moved. The chart names its image by digest too:
+
+```sh
+helm install vaultwarden-operator "oci://$chart" --namespace vaultwarden-operator-system \
+  --set vault.organizationId="$ORGANIZATION" --wait
+```
+
+If Vaultwarden runs in the cluster and its pod listens on another port than 443, add that port to
+`networkPolicy.egressPorts`. All values are in the [chart's README](charts/vaultwarden-operator/README.md).
+`helm template` takes the same arguments and prints the manifests, for GitOps.
+
+### 5. The application
+
+```sh
+kubectl apply -f - <<'EOF'
+apiVersion: secrets.vaultwarden.io/v1
+kind: VaultwardenSecret
+metadata:
+  name: database
+  namespace: my-app
+spec:
+  data:
+    - key: password          # key in the Secret
+      secretName: database   # entry in the collection
+      field: password
+EOF
+kubectl -n my-app wait vws/database --for=jsonpath='{.status.ready}'=true --timeout=2m
+```
+
+The Secret `database` now has the password. If the command times out, `kubectl -n my-app describe vws database`
+says why.
 
 ## How it works
+
+![Sequence diagram: every minute the operator fetches encrypted entries from Vaultwarden. For a VaultwardenSecret it looks only in the collection with the namespace's name, decrypts what is asked for and writes a Kubernetes Secret, which the application reads. If the entries cannot be read, the Secret stays as it is.](pages/how-it-works.svg)
 
 1. The operator authenticates with Vaultwarden once at startup using a single user account (standard Bitwarden auth — **not** the admin token).
 2. All Bitwarden decryption happens **client-side inside the operator** using native Rust crypto — no CLI dependency.
@@ -120,6 +220,47 @@ with `adoptExistingSecret`: without `target.type`, it becomes `Opaque`.
 
 > **Upgrading:** apply the new CRD before or together with the operator (a `helm upgrade` does both; the `helm.sh/resource-policy: keep` annotation only prevents deletion on uninstall). An old CRD schema silently prunes `secretName`, `vault`, `defaultVault`, `field`, `customField`, `adoptExistingSecret`, and `target`.
 
+#### Upgrading to 2.0.0
+
+2.0.0 is the first version of this fork. Existing Secrets stay as they are during the upgrade, also those of a
+resource that no longer syncs. Before you upgrade:
+
+- **Move the entries into collections.** A namespace only reads the collection that has its name, in one
+  organization. Entries of the personal vault or of another organization are no longer found. The original
+  operator finds entries in collections too, so you can do this first.
+- **Remove `defaultVault` and `vault`** from the resources right after the upgrade; a resource that sets one
+  doesn't sync. `vault.accessPolicy` is gone: the collections decide now.
+- **`https://` is required**, unless `vault.allowHttp` is set. A private certificate authority goes into
+  `vault.ca.configMap`. Proxy settings in the environment are ignored.
+- **The API key belongs in the credentials Secret.** In `extraEnv` it is ignored.
+- **The key derivation of the operator's account has to be within the [limits](#notes)**, which include
+  Vaultwarden's defaults.
+- **The vault is read every minute** instead of every five, and a copy older than five minutes is not used.
+- **Monitoring needs `networkPolicy.monitoring`**, or the network policy blocks it.
+- **The raw manifests in `config/` are gone**, except for the CRD. Use `helm template`.
+
+The chart has a new address. `--reset-then-reuse-values` keeps your settings; `--reuse-values` would also keep
+the original's image:
+
+```sh
+helm upgrade vaultwarden-operator "oci://$chart" --namespace vaultwarden-operator-system \
+  --reset-then-reuse-values --set vault.organizationId="$ORGANIZATION" --wait
+```
+
+If you set `image.repository` or `image.tag` yourself, add `--set image.repository=ghcr.io/ezintz/vaultwarden-operator`
+and `--set image.tag=null`.
+
+`--wait` shows that the operator runs, not that it can log in. So [force a sync](#force-refresh) of a resource and see
+whether it is ready.
+
+To go back to the original 1.x, put `defaultVault` and `vault` back where you removed them. `helm history`
+shows the number of the last revision with the chart 1.x:
+
+```sh
+helm history vaultwarden-operator --namespace vaultwarden-operator-system
+helm rollback vaultwarden-operator "$REVISION" --namespace vaultwarden-operator-system
+```
+
 #### Upgrading to 1.0.1
 
 - **Each installation is now one device in Vaultwarden.** Earlier versions logged in as a new device on
@@ -138,26 +279,10 @@ with `adoptExistingSecret`: without `target.type`, it becomes `Opaque`.
   then apply a manifest that still uses `vaultwardenSecret`, it is rejected with
   `vaultwardenSecret was removed in 1.0; rename it to secretName`, so update those manifests too.
   Otherwise a GitOps tool keeps failing to sync them.
-- **You can't simply go back to a 0.x release.** The cluster stores resources as `v1` from now on, and
-  Kubernetes rejects the CRD of older releases, which doesn't have that version. See
-  [Rolling back from 1.0.0](#rolling-back-from-100).
+- **You can't go back to a 0.x release** without its CRD being rejected: the cluster stores resources as `v1`
+  from now on.
 - **Kubernetes 1.25 or newer is required.** The rejection above relies on CEL validation rules.
 - Apply the new CRD before or together with the operator, as for every upgrade (`helm upgrade` does both).
-
-#### Rolling back from 1.0.0
-
-Stay on the 1.0 chart, which keeps its CRD, and run the 0.6.0 image:
-
-```sh
-helm upgrade vaultwarden-operator vaultwarden-operator/vaultwarden-operator \
-  --namespace vaultwarden-operator-system --version 1.0.1 --reuse-values --set image.tag=0.6.0
-```
-
-Existing Secrets stay as they are and keep syncing. But 0.6.0 doesn't watch Secrets that 1.0 has
-updated: if one is deleted or edited, it is only restored at the next `syncInterval` (5 minutes by
-default). To restore it right away, [force a sync](#force-refresh).
-
-To return to 1.0, remove the `image.tag` override.
 
 #### Upgrading to 0.5.0
 
@@ -223,7 +348,7 @@ email or certificate authority needs a restart.
 
 After a refused login the operator offers the same password again only after 1, 2, 4, 8 and then every 10
 minutes, also at startup. A changed one is tried at the next refresh. A restart tries at once.
-If Vaultwarden answers that there are too many logins, the operator waits a minute.
+If Vaultwarden or a proxy before it turns logins away (429 or 403), the operator waits a minute.
 
 ### Force refresh
 
@@ -240,8 +365,9 @@ kubectl annotate vws -n my-namespace --all secrets.vaultwarden.io/force-sync=1
 The operator re-fetches the vault from Vaultwarden (bypassing both the cache and the
 `VAULT_CACHE_MIN_REFRESH_INTERVAL` cooldown), rewrites the managed `Secret`, updates
 `status`, and then **removes the annotation** — so the exact same command works again next
-time, with no `--overwrite` and no unique value needed (the value is ignored). Annotating
-many CRs at once collapses into a single `/api/sync` call. If the forced refresh fails, the
+time, with no `--overwrite` and no unique value needed (the value is ignored). Requests that
+wait at the same time share one `/api/sync` call, and forced calls are at least five seconds apart, so a namespace with
+many CRs takes a little longer: ten are synced at a time. If the forced refresh fails, the
 CR goes `Ready=false` with the reason in `status.lastSyncError`.
 
 ### Choosing which value to read
@@ -291,7 +417,8 @@ If the vault can't be read for longer than `VAULT_CACHE_MAX_AGE`, resources go `
 next sync. The metrics show it earlier.
 
 `/metrics` on port 8081 serves Prometheus metrics. They include the names and namespaces of your
-`VaultwardenSecret`s, but no vault data. Only the leader reports more than the first one:
+`VaultwardenSecret`s, but no vault data, so the network policy lets nobody in until you list your monitoring in
+`networkPolicy.monitoring`. Only the leader reports more than the first one:
 
 | Metric | Meaning |
 |---|---|
@@ -320,39 +447,85 @@ absent(vaultwarden_operator_leader == 1)
 The operator also publishes Kubernetes Events on a `VaultwardenSecret` when its sync starts failing,
 fails for a different reason, or recovers. `kubectl describe vws <name>` shows them.
 
-## Install via Helm
+## Migrate from External Secrets
 
-The chart is in the GitHub container registry; the [releases](https://github.com/ezintz/vaultwarden-operator/releases)
-list its versions. It names its image by digest.
+For applications that get their Secrets from Vaultwarden through
+[External Secrets Operator](https://external-secrets.io).
+Both can run side by side,
+with the same account and organization, so you can move one application at a time. The Secret stays in place all
+the while, so running pods don't notice.
 
-```sh
-# Create the credentials Secret first (see below), then:
-helm install vaultwarden-operator oci://ghcr.io/ezintz/charts/vaultwarden-operator \
-  --version 2.0.0 \
-  --namespace vaultwarden-operator-system \
-  --create-namespace \
-  --set vault.organizationId=00000000-0000-0000-0000-000000000000  # yours
+The collection needs the name of the application's namespace. The parts of an `ExternalSecret` become:
+
+| `ExternalSecret` | `VaultwardenSecret` |
+|---|---|
+| `metadata.name` or `target.name` | `metadata.name`: the Secret always has the name of the resource |
+| `data[].secretKey` | `data[].key` |
+| `remoteRef.key`, the entry | `data[].secretName` |
+| `remoteRef.property`: `username`, `password` or `notes` | `data[].field` |
+| `remoteRef.property`: a custom field | `data[].customField` |
+| `refreshInterval` | `syncInterval` |
+
+`target.template` and `dataFrom` have no counterpart.
+
+**1. Write the new resource** to `database.yaml`, with `adoptExistingSecret`, because the Secret exists already. It
+needs every key that the Secret has now, and the same type, which `kubectl -n my-app get secret database` shows:
+another type cannot be set on a Secret, so the operator would delete and recreate it.
+
+```yaml
+apiVersion: secrets.vaultwarden.io/v1
+kind: VaultwardenSecret
+metadata:
+  name: database
+  namespace: my-app
+spec:
+  adoptExistingSecret: true
+  target:
+    type: Opaque
+  data:
+    - key: password
+      secretName: database
+      field: password
 ```
 
-See [`charts/vaultwarden-operator/README.md`](charts/vaultwarden-operator/README.md) for the full values reference.
-
-### The credentials Secret
+**2. Check that it can be read.** A copy under another name makes a Secret of its own, and changes nothing else:
 
 ```sh
-kubectl create namespace vaultwarden-operator-system
-
-kubectl create secret generic vaultwarden-operator-credentials \
-  --namespace vaultwarden-operator-system \
-  --from-literal=VAULTWARDEN_URL=https://vault.example.com \
-  --from-literal=VAULTWARDEN_EMAIL=operator@example.com \
-  --from-literal=VAULTWARDEN_PASSWORD=supersecret
+sed -e 's/^  name: database$/  name: database-migration-check/' \
+    -e 's/adoptExistingSecret: true/adoptExistingSecret: false/' database.yaml | kubectl create -f - &&
+  kubectl -n my-app wait vws/database-migration-check --for=jsonpath='{.status.ready}'=true --timeout=2m &&
+  old=$(kubectl -n my-app get secret database -o jsonpath='{.type} {.data}') &&
+  new=$(kubectl -n my-app get secret database-migration-check -o jsonpath='{.type} {.data}') &&
+  [ "$old" = "$new" ] && echo "Same type and data"
 ```
 
-For API-key auth (bypasses 2FA), also add `VAULTWARDEN_CLIENT_ID` and `VAULTWARDEN_CLIENT_SECRET` to the above Secret. They are used when both are present; the operator logs `using API-key (client_credentials) grant` at startup.
+Go on only if it says so: the operator replaces everything in the Secret. If the copy was created, remove it:
 
-### Without Helm in the cluster
+```sh
+kubectl -n my-app delete vws database-migration-check
+```
 
-`helm template` takes the same arguments and prints the manifests, for `kubectl apply` or GitOps.
+**3. Hand the Secret over.** `--cascade=orphan` is what keeps it: without it, Kubernetes deletes the Secret
+together with the `ExternalSecret`. If a GitOps tool manages the `ExternalSecret`, stop its sync first, because
+it would delete without that option or put the resource back:
+
+```sh
+kubectl -n my-app get externalsecret database -o yaml |
+  grep -vE '^  (resourceVersion|uid):' > externalsecret-backup.yaml &&
+  kubectl -n my-app delete externalsecret database --cascade=orphan &&
+  kubectl apply -f database.yaml &&
+  kubectl -n my-app wait vws/database --for=jsonpath='{.status.ready}'=true --timeout=2m
+```
+
+**Going back** works the same way:
+
+```sh
+kubectl -n my-app delete vws database --cascade=orphan &&
+  kubectl apply -f externalsecret-backup.yaml &&
+  kubectl -n my-app wait externalsecret/database --for=condition=Ready --timeout=2m
+```
+
+Remove External Secrets Operator only when no `ExternalSecret` is left.
 
 ## Environment variables
 
@@ -371,20 +544,26 @@ For API-key auth (bypasses 2FA), also add `VAULTWARDEN_CLIENT_ID` and `VAULTWARD
 
 ## Development
 
-```sh
-# Run tests (crypto unit tests are the primary correctness gate)
-cargo test
+[mise](https://mise.jdx.dev), active in your shell, provides the tools after `mise install`. The image
+needs Docker.
 
-# Generate the CRD YAML
+```sh
+just test
+just lint
+just vuln           # known vulnerabilities in the dependencies
+just chart
+just image vwo:test   # a second argument, such as linux/amd64, builds for another processor
+just scan vwo:test    # known vulnerabilities in that image
+
+# After a change to the resource
 cargo run --bin crdgen > config/crd/vaultwardensecret.yaml
 
-# Run locally against a cluster (uses in-cluster or ~/.kube/config)
-VAULTWARDEN_URL=... VAULTWARDEN_ORGANIZATION_ID=... VAULTWARDEN_EMAIL=... VAULTWARDEN_PASSWORD=... cargo run
-
-# Lint
-cargo clippy --all-targets -- -D warnings
-cargo fmt --check
+# The whole path, on a throwaway kind cluster with a real Vaultwarden. Also needs kubectl, Node.js,
+# Python, OpenSSL and Go.
+scripts/e2e-test.sh
 ```
+
+[How to release](docs/release.md)
 
 ## Architecture
 
@@ -414,7 +593,8 @@ src/
 - **All-or-nothing fetch** — if any vault item listed in a CR is not found, the entire sync fails and no partial Secret is written.
 - **Vault cache** — refreshed in the background every minute. Reconciles read from this cache (no per-reconcile HTTP sync). Its entries stay encrypted; a sync decrypts only those of its namespace's collection. The key is in memory too, so this limits what a bug can mix up, not what someone who can read the operator's memory gets.
 - **Connection to Vaultwarden** — its certificate is checked against the CA certificates in the image, or only against yours (`VAULTWARDEN_CA_FILE`). Redirects are not followed, and proxy settings in the environment are ignored.
-- **Limits** — a vault may have 48 MiB, as sent by Vaultwarden, and one entry 4 MiB. A larger vault is not read; a larger entry is left out, and the log names its ID. An account may see 50,000 entries, in all its organizations. Its key derivation may be PBKDF2 with 5,000 to 2,000,000 iterations, or Argon2id with 2 to 10 iterations, 15 to 128 MiB and a parallelism of 1 to 16. Ten resources are synced at a time.
+- **Limits** — a vault may have 48 MiB, as sent by Vaultwarden, and one entry 4 MiB. A larger vault is not read; a larger entry is left out, and the log names its ID. An account may see 50,000 entries, in all its organizations. Its key derivation may be PBKDF2 with 5,000 to 2,000,000 iterations, or Argon2id with 2 to 10 iterations, 15 to 128 MiB and a parallelism of 1 to 16. Ten resources are synced at a time, and one of them decrypts. `syncInterval` is at most a year (`8760h`).
+- **Many resources** — the operator keeps every `VaultwardenSecret` in memory, so a namespace that may create any number of them can exhaust it. Where you don't trust one that far, a `ResourceQuota` with `count/vaultwardensecrets.secrets.vaultwarden.io` limits them.
 - **Logs** — neither the log nor the status of a resource repeats what Vaultwarden answered, except for the IDs of entries and collections, and the names in a certificate that does not fit.
 - The operator does **not** expose vault data over HTTP — the server on `:8081` has only `/healthz`, `/readyz`, and `/metrics`.
 
