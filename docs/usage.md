@@ -20,6 +20,9 @@ spec:
 ```
 
 This creates a `Secret` named `my-app-secrets` in `my-app` with `DATABASE_PASSWORD` and `API_KEY` populated from vault.
+If any vault item listed in a CR is not found, the entire sync fails and no partial Secret is written.
+
+To sync at once instead of at the next interval, [force a refresh](administration.md#force-refresh).
 
 ## Choosing which value to read
 

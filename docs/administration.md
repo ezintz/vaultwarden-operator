@@ -33,7 +33,9 @@ cluster.
 ## Vault cache refresh
 
 Reconciles never hit Vaultwarden directly — they read an in-memory cache that is
-re-synced in the background. Three settings control this, all set as environment
+re-synced in the background. Its entries stay encrypted; a sync decrypts only those of its namespace's collection. The key is in memory too, so this limits what a bug can mix up, not what someone who can read the operator's memory gets.
+
+Three settings control this, all set as environment
 variables on the operator (see `vault.cacheRefreshInterval`,
 `vault.cacheMaxAge` and `vault.minRefreshInterval` in the Helm chart's `values.yaml`):
 
@@ -153,13 +155,22 @@ fails for a different reason, or recovers. `kubectl describe vws <name>` shows t
 | `VAULTWARDEN_CLIENT_SECRET` | ❌ | API key client secret (bypasses 2FA) |
 | `RUST_LOG` | ❌ | Log level (default: `info`) |
 
-## Notes
+## Connection to Vaultwarden
 
-- **Leader election** — you can run several replicas for high availability. One is active; the others take over if it goes away.
-- **All-or-nothing fetch** — if any vault item listed in a CR is not found, the entire sync fails and no partial Secret is written.
-- **Vault cache** — refreshed in the background every minute. Reconciles read from this cache (no per-reconcile HTTP sync). Its entries stay encrypted; a sync decrypts only those of its namespace's collection. The key is in memory too, so this limits what a bug can mix up, not what someone who can read the operator's memory gets.
-- **Connection to Vaultwarden** — its certificate is checked against the CA certificates in the image, or only against yours (`VAULTWARDEN_CA_FILE`). Redirects are not followed, and proxy settings in the environment are ignored.
-- **Limits** — a vault may have 48 MiB, as sent by Vaultwarden, and one entry 4 MiB. A larger vault is not read; a larger entry is left out, and the log names its ID. An account may see 50,000 entries, in all its organizations. Its key derivation may be PBKDF2 with 5,000 to 2,000,000 iterations, or Argon2id with 2 to 10 iterations, 15 to 128 MiB and a parallelism of 1 to 16. Ten resources are synced at a time, and one of them decrypts. `syncInterval` is at most a year (`8760h`).
-- **Many resources** — the operator keeps every `VaultwardenSecret` in memory, so a namespace that may create any number of them can exhaust it. Where you don't trust one that far, a `ResourceQuota` with `count/vaultwardensecrets.secrets.vaultwarden.io` limits them.
-- **Logs** — neither the log nor the status of a resource repeats what Vaultwarden answered, except for the IDs of entries and collections, and the names in a certificate that does not fit.
-- The operator does **not** expose vault data over HTTP — the server on `:8081` has only `/healthz`, `/readyz`, and `/metrics`.
+Its certificate is checked against the CA certificates in the image, or only against yours (`VAULTWARDEN_CA_FILE`). Redirects are not followed, and proxy settings in the environment are ignored.
+
+## Limits
+
+A vault may have 48 MiB, as sent by Vaultwarden, and one entry 4 MiB. A larger vault is not read; a larger entry is left out, and the log names its ID. An account may see 50,000 entries, in all its organizations. Its key derivation may be PBKDF2 with 5,000 to 2,000,000 iterations, or Argon2id with 2 to 10 iterations, 15 to 128 MiB and a parallelism of 1 to 16. Ten resources are synced at a time, and one of them decrypts. `syncInterval` is at most a year (`8760h`).
+
+**Many resources**: the operator keeps every `VaultwardenSecret` in memory, so a namespace that may create any number of them can exhaust it. Where you don't trust one that far, a `ResourceQuota` with `count/vaultwardensecrets.secrets.vaultwarden.io` limits them.
+
+## High availability
+
+You can run several replicas for high availability. One is active; the others take over if it goes away.
+
+## Logs and the web server
+
+Neither the log nor the status of a resource repeats what Vaultwarden answered, except for the IDs of entries and collections, and the names in a certificate that does not fit.
+
+The operator does **not** expose vault data over HTTP — the server on `:8081` has only `/healthz`, `/readyz`, and `/metrics`.

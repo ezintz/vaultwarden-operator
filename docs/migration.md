@@ -35,7 +35,7 @@ resource that no longer syncs. Before you upgrade:
 - **`https://` is required**, unless `vault.allowHttp` is set. A private certificate authority goes into
   `vault.ca.configMap`. Proxy settings in the environment are ignored.
 - **The API key belongs in the credentials Secret.** In `extraEnv` it is ignored.
-- **The key derivation of the operator's account has to be within the [limits](administration.md#notes)**, which include
+- **The key derivation of the operator's account has to be within the [limits](administration.md#limits)**, which include
   Vaultwarden's defaults.
 - **The vault is read every minute** instead of every five, and a copy older than five minutes is not used.
 - **Monitoring needs `networkPolicy.monitoring`**, or the network policy blocks it.
@@ -86,7 +86,6 @@ helm rollback vaultwarden-operator "$REVISION" --namespace vaultwarden-operator-
 - **You can't go back to a 0.x release** without its CRD being rejected: the cluster stores resources as `v1`
   from now on.
 - **Kubernetes 1.25 or newer is required.** The rejection above relies on CEL validation rules.
-- Apply the new CRD before or together with the operator, as for every upgrade (`helm upgrade` does both).
 
 ## Upgrading to 0.5.0
 
