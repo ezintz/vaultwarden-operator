@@ -100,11 +100,8 @@ for arg in "$@"; do
 done
 
 WORKDIR="$(mktemp -d)"
-# Keep the kubectl context and the Bitwarden CLI login of whoever runs this untouched.
+# Keep the kubectl context of whoever runs this untouched.
 export KUBECONFIG="$WORKDIR/kubeconfig"
-export BITWARDENCLI_APPDATA_DIR="$WORKDIR/bw"
-mkdir -p "$BITWARDENCLI_APPDATA_DIR"
-export NODE_EXTRA_CA_CERTS="$WORKDIR/ca.crt"
 PORT_FORWARD_PID=""
 
 log()  { printf '\n\033[1;34m==>\033[0m %s\n' "$*"; }
@@ -160,9 +157,6 @@ step_prereqs() {
 
   log "Installing e2e Node helper dependencies"
   (cd "$E2E_DIR" && npm install --no-audit --no-fund >/dev/null)
-  # Includes the Bitwarden CLI: Vaultwarden rejects versions that are too old, such as a
-  # globally installed one may be.
-  export PATH="$E2E_DIR/node_modules/.bin:$PATH"
   (cd "$E2E_DIR" && npx --yes playwright install chromium >/dev/null)
 }
 
@@ -284,56 +278,43 @@ EOF
   port_forward_vaultwarden
 
   seed_account "$TEST_EMAIL"
-  bw_item app-test <<<'{"type":1,"name":"test-secret","login":{"username":"myuser","password":"s3cr3t-value-123","uris":[]},"fields":[]}'
-  ITEM_ID="$(bw list items --search test-secret | python3 -c 'import json,sys;print(json.load(sys.stdin)[0]["id"])')"
-
-  # What the namespace app-test must not get: the same name elsewhere, and names it lacks.
-  bw_item other-app <<<'{"type":1,"name":"test-secret","login":{"username":"other","password":"other-value","uris":[]},"fields":[]}'
-  bw_item other-app <<<'{"type":1,"name":"other-secret","login":{"username":"other","password":"other-value","uris":[]},"fields":[]}'
-  bw_item "" <<<'{"type":1,"name":"test-secret","login":{"username":"personal","password":"personal-value","uris":[]},"fields":[]}'
-  bw_item "" <<<'{"type":1,"name":"personal-secret","login":{"username":"personal","password":"personal-value","uris":[]},"fields":[]}'
-  bw_item app-test <<<'{"type":1,"name":"twin-secret","login":{"username":"a","password":"a","uris":[]},"fields":[]}'
-  bw_item app-test <<<'{"type":1,"name":"twin-secret","login":{"username":"b","password":"b","uris":[]},"fields":[]}'
+  # Apart from the first, what the namespace app-test must not get: the same name
+  # elsewhere, names it lacks, and a name that exists twice.
+  ITEM_ID="$(change_vault <<'EOF' | sed -n 1p
+[
+  {"in": "app-test", "name": "test-secret", "username": "myuser", "password": "s3cr3t-value-123"},
+  {"in": "other-app", "name": "test-secret", "username": "other", "password": "other-value"},
+  {"in": "other-app", "name": "other-secret", "username": "other", "password": "other-value"},
+  {"name": "test-secret", "username": "personal", "password": "personal-value"},
+  {"name": "personal-secret", "username": "personal", "password": "personal-value"},
+  {"in": "app-test", "name": "twin-secret", "username": "a", "password": "a"},
+  {"in": "app-test", "name": "twin-secret", "username": "b", "password": "b"}
+]
+EOF
+  )"
 }
 
 # Registers an account with an organization that has the collections the CRs need, and
-# leaves the Bitwarden CLI logged in to it.
+# makes it the account that change_vault works on.
 seed_account() {
-  local url="https://127.0.0.1:${VW_PORT}" org_id member name id encoded
+  local url="https://127.0.0.1:${VW_PORT}"
+  VAULT_EMAIL="$1"
   log "Creating the account $1 and the organization '$ORG_NAME' in the web vault"
   node "$E2E_DIR/register.js" "$url" "$1" "$TEST_NAME" "$TEST_PASSWORD"
-  node "$E2E_DIR/create-org.js" "$url" "$1" "$TEST_PASSWORD" "$ORG_NAME"
+  node "$E2E_DIR/create-org.js" "$url" "$1" "$TEST_PASSWORD" "$ORG_NAME" >"$WORKDIR/organization"
 
-  unset BW_SESSION
-  bw logout >/dev/null 2>&1 || true
-  bw config server "$url" >/dev/null
-  BW_SESSION="$(bw login "$1" "$TEST_PASSWORD" --raw)"
-  export BW_SESSION
-  bw sync >/dev/null
-
-  org_id="$(bw list organizations | python3 -c 'import json,sys;print(json.load(sys.stdin)[0]["id"])')"
-  member="$(bw list org-members --organizationid "$org_id" | python3 -c 'import json,sys;print(json.load(sys.stdin)[0]["id"])')"
-  echo "$org_id" >"$WORKDIR/organization"
   # "twins" exists twice: the namespace of that name must be refused.
-  for name in app-test other-app argocd twins twins; do
-    encoded="$(bw encode <<<"{\"organizationId\":\"$org_id\",\"name\":\"$name\",\"externalId\":null,\"groups\":[],\"users\":[{\"id\":\"$member\",\"readOnly\":false,\"hidePasswords\":false,\"manage\":true}]}")"
-    id="$(bw create org-collection --organizationid "$org_id" "$encoded" | python3 -c 'import json,sys;print(json.load(sys.stdin)["id"])')"
-    echo "$id" >"$WORKDIR/collection-$name"
-  done
-  bw sync >/dev/null
+  change_vault >/dev/null <<'EOF'
+[
+  {"collection": "app-test"}, {"collection": "other-app"}, {"collection": "argocd"},
+  {"collection": "twins"}, {"collection": "twins"}
+]
+EOF
 }
 
-# Creates the item given on stdin in a collection, or in the personal vault: bw_item <collection or "">
-bw_item() {
-  local org="" collection="" encoded
-  [ -z "$1" ] || { org="$(cat "$WORKDIR/organization")"; collection="$(cat "$WORKDIR/collection-$1")"; }
-  encoded="$(ORG="$org" COLLECTION="$collection" python3 -c '
-import json, os, sys
-item = json.load(sys.stdin)
-item["organizationId"] = os.environ["ORG"] or None
-item["collectionIds"] = [os.environ["COLLECTION"]] if os.environ["COLLECTION"] else None
-print(json.dumps(item))' | bw encode)"
-  bw create item "$encoded" >/dev/null
+# Makes the changes given on stdin (see vault.js) and prints the id of each changed object.
+change_vault() {
+  node "$E2E_DIR/vault.js" "https://127.0.0.1:${VW_PORT}" "$VAULT_EMAIL" "$TEST_PASSWORD"
 }
 
 # ---------------------------------------------------------------------------
@@ -785,11 +766,9 @@ EOF
   [ -n "$err" ] || die "expected an initial cache-miss failure for test-secret-refresh-miss, got none"
 
   log "Creating the previously-missing vault item"
-  local item_json="$WORKDIR/refresh-miss-item.json"
-  cat >"$item_json" <<EOF
-{"organizationId":null,"folderId":null,"type":1,"name":"refresh-miss-secret","notes":null,"favorite":false,"reprompt":0,"login":{"username":"refreshuser","password":"refresh-value-789","totp":null,"uris":[]},"fields":[],"passwordHistory":[]}
+  change_vault >/dev/null <<'EOF'
+[{"in": "app-test", "name": "refresh-miss-secret", "username": "refreshuser", "password": "refresh-value-789"}]
 EOF
-  bw_item app-test <"$item_json"
 
   # Well under the 30min background refresh interval, but comfortably past the
   # ~30s on-demand refresh cooldown plus a couple of 10s reconcile retries.
@@ -827,13 +806,11 @@ wait_force_sync_annotation_cleared() {
 step_verify_force_sync() {
   log "Verifying the force-sync annotation bypasses the vault cache"
 
-  local item_json="$WORKDIR/force-sync-item.json"
-  cat >"$item_json" <<EOF
-{"organizationId":null,"folderId":null,"type":1,"name":"force-sync-secret","notes":null,"favorite":false,"reprompt":0,"login":{"username":"forceuser","password":"force-value-1","totp":null,"uris":[]},"fields":[],"passwordHistory":[]}
+  local item_id
+  item_id="$(change_vault <<'EOF'
+[{"in": "app-test", "name": "force-sync-secret", "username": "forceuser", "password": "force-value-1"}]
 EOF
-  bw_item app-test <"$item_json"
-  local item_id encoded
-  item_id="$(bw list items --search force-sync-secret | python3 -c 'import json,sys;print(json.load(sys.stdin)[0]["id"])')"
+  )"
 
   # Default (5m) syncInterval on purpose: nothing but the annotation should be
   # able to refresh this Secret within the windows asserted below.
@@ -862,13 +839,11 @@ EOF
   done
   [ "$value" = "force-value-1" ] || die "initial sync of test-secret-force-sync failed (got: $value)"
 
-  local round new_value updated
+  local round new_value
   for round in 2 3; do
     new_value="force-value-${round}"
     log "Rotating vault item to ${new_value} and force-syncing"
-    updated="$(bw get item "$item_id" | NEW_VALUE="$new_value" python3 -c 'import json,os,sys; d=json.load(sys.stdin); d["login"]["password"]=os.environ["NEW_VALUE"]; print(json.dumps(d))')"
-    encoded="$(echo "$updated" | bw encode)"
-    bw edit item "$item_id" "$encoded" >/dev/null
+    change_vault >/dev/null <<<"[{\"id\": \"$item_id\", \"password\": \"$new_value\"}]"
 
     # The exact same command each round (no --overwrite) proves repeatability;
     # it only succeeds if the operator removed the previous annotation.
@@ -910,11 +885,7 @@ step_verify_failover() {
   log "failover OK: leadership moved from $old_holder to $new_holder"
 
   log "Rotating a vault item to verify that the new leader syncs"
-  local updated
-  updated="$(bw get item "$ITEM_ID" | python3 -c 'import json,sys; d=json.load(sys.stdin); d["login"]["password"]="rotated-value-456"; print(json.dumps(d))')"
-  local encoded
-  encoded="$(echo "$updated" | bw encode)"
-  bw edit item "$ITEM_ID" "$encoded" >/dev/null
+  change_vault >/dev/null <<<"[{\"id\": \"$ITEM_ID\", \"password\": \"rotated-value-456\"}]"
 
   # A second CR, whose Secret can only come from the new leader.
   kubectl apply -f - >/dev/null <<'EOF'
@@ -962,11 +933,10 @@ wait_secret_value() {
 
 step_verify_sources_and_ownership() {
   log "Verifying notes/uri/customField sources"
-  local item_json="$WORKDIR/sources-item.json"
-  cat >"$item_json" <<'EOF'
-{"organizationId":null,"folderId":null,"type":1,"name":"sources-secret-full","notes":"line 1\nline 2","favorite":false,"reprompt":0,"login":{"username":"srcuser","password":"srcpass","totp":null,"uris":[{"match":null,"uri":"https://s3.example.com"}]},"fields":[{"name":"bucket","value":"backups","type":0}],"passwordHistory":[]}
+  change_vault >/dev/null <<'EOF'
+[{"in": "app-test", "name": "sources-secret-full", "username": "srcuser", "password": "srcpass",
+  "uri": "https://s3.example.com", "notes": "line 1\nline 2", "fields": [{"name": "bucket", "value": "backups"}]}]
 EOF
-  bw_item app-test <"$item_json"
 
   # A Secret the CR doesn't own must survive until adoption is requested.
   kubectl -n app-test create secret generic test-sources --from-literal=theirs=keep-me >/dev/null
@@ -1058,11 +1028,10 @@ patch_target() {
 
 step_verify_target() {
   log "Verifying spec.target with an ArgoCD repository credential"
-  local item_json="$WORKDIR/target-item.json"
-  cat >"$item_json" <<'EOF'
-{"organizationId":null,"folderId":null,"type":1,"name":"argocd-gitea-lugnote","notes":null,"favorite":false,"reprompt":0,"login":{"username":"argocd","password":"gitea-token","totp":null,"uris":[{"match":null,"uri":"https://git.home.shdw.pw/jordan/LugNote.git"}]},"fields":[],"passwordHistory":[]}
+  change_vault >/dev/null <<'EOF'
+[{"in": "argocd", "name": "argocd-gitea-lugnote", "username": "argocd", "password": "gitea-token",
+  "uri": "https://git.home.shdw.pw/jordan/LugNote.git"}]
 EOF
-  bw_item argocd <"$item_json"
 
   kubectl create namespace argocd >/dev/null
   kubectl apply -f - >/dev/null <<'EOF'
@@ -1277,12 +1246,6 @@ EOF
   kubectl -n app-test delete vws survivor --wait=false >/dev/null
   kubectl -n vw delete pod vault-db --now >/dev/null
   port_forward_vaultwarden
-  bw login --check >/dev/null 2>&1 || true
-  bw logout >/dev/null 2>&1 || true
-  unset BW_SESSION
-  BW_SESSION="$(bw login "$TEST_EMAIL" "$TEST_PASSWORD" --raw)"
-  export BW_SESSION
-  bw sync >/dev/null
   log "failures OK (Secrets stayed the same, and syncs recovered without a restart)"
 }
 
@@ -1352,7 +1315,7 @@ switch_to_api_key() {
 step_verify_api_key_auth() {
   [ "$SKIP_API_KEY" = true ] && { warn "Skipping API-key auth test (--skip-api-key)"; return; }
   log "Fetching a personal API key for the test account (drives the web vault UI)"
-  # `bw` has no non-interactive command for this -- same constraint as
+  # Only the web vault can do this without prompting -- same constraint as
   # register.js -- so it's scraped from the web vault's Settings > Security >
   # Keys > "View API key" flow via get-api-key.js.
   switch_to_api_key "$TEST_EMAIL"
@@ -1376,7 +1339,10 @@ EOF
 step_verify_v2_account() {
   log "Creating an account with V2 encryption"
   seed_account "$V2_EMAIL"
-  bw_item app-test <<<'{"type":1,"name":"test-secret","notes":"v2-notes","login":{"username":"v2-user","password":"v2-password","uris":[]},"fields":[{"name":"TOKEN","value":"v2-token","type":1}]}'
+  change_vault >/dev/null <<'EOF'
+[{"in": "app-test", "name": "test-secret", "username": "v2-user", "password": "v2-password",
+  "notes": "v2-notes", "fields": [{"name": "TOKEN", "value": "v2-token", "hidden": true}]}]
+EOF
 
   # Make sure this tests what it says: otherwise a change in the web vault or in the
   # server's defaults could silently turn this into another V1 account.
@@ -1446,8 +1412,12 @@ step_verify_listed_namespaces() {
   local ns uid synced
   kubectl create namespace other-app --dry-run=client -o yaml | kubectl apply -f - >/dev/null
   kubectl -n other-app delete vaultwardensecrets --all --timeout=30s >/dev/null
-  bw_item app-test <<<'{"type":1,"name":"listed-secret","login":{"username":"l","password":"listed-app-test","uris":[]},"fields":[]}'
-  bw_item other-app <<<'{"type":1,"name":"listed-secret","login":{"username":"l","password":"listed-other-app","uris":[]},"fields":[]}'
+  change_vault >/dev/null <<'EOF'
+[
+  {"in": "app-test", "name": "listed-secret", "username": "l", "password": "listed-app-test"},
+  {"in": "other-app", "name": "listed-secret", "username": "l", "password": "listed-other-app"}
+]
+EOF
   list_namespaces app-test
 
   # The first has the finalizer of an earlier version, which only an operator could remove.

@@ -4,14 +4,14 @@
 //
 // Why: this is the same constraint as register.js — issuing an API key
 // requires re-hashing the master password client-side, which only the web
-// vault / official clients do. `bw` has no CLI command for it, and hand-
-// rolling Vaultwarden's PBKDF2/Argon2id hash in a shell script would just
-// duplicate crypto logic the Rust operator already implements correctly.
+// vault / official clients do. Hand-rolling Vaultwarden's PBKDF2/Argon2id
+// hash in a shell script would just duplicate crypto logic the Rust operator
+// already implements correctly.
 //
 // Usage: node get-api-key.js <httpsBaseUrl> <email> <password>
 // Prints {"clientId":"...","clientSecret":"..."} as JSON to stdout.
 const { chromium } = require("playwright");
-const { dismissOnboarding } = require("./dismiss-onboarding");
+const { login } = require("./login");
 
 const [, , BASE, EMAIL, PASSWORD] = process.argv;
 if (!BASE || !EMAIL || !PASSWORD) {
@@ -25,20 +25,7 @@ if (!BASE || !EMAIL || !PASSWORD) {
   const page = await context.newPage();
   page.on("pageerror", (err) => console.error("PAGE ERROR:", err.message));
 
-  await page.goto(`${BASE}/#/login`, { waitUntil: "networkidle" });
-  await page.getByLabel(/Email address/i).fill(EMAIL);
-  await page.getByRole("button", { name: "Continue" }).click();
-  await page.waitForTimeout(1500);
-
-  // Matched by id rather than accessible label text: the web vault's label
-  // markup adds a "*" required marker inline, which changes the computed
-  // accessible name (e.g. "Master password (required)" became "Master
-  // password * (required)"), while this id has stayed stable across both
-  // the login form and the re-confirmation modal below.
-  await page.locator("#masterPassword").fill(PASSWORD);
-  await page.getByRole("button", { name: "Log in" }).click();
-  await page.waitForTimeout(2000);
-  await dismissOnboarding(page);
+  await login(page, BASE, EMAIL, PASSWORD);
 
   await page.goto(`${BASE}/#/settings/security/security-keys`, { waitUntil: "networkidle" });
   await page.waitForTimeout(1000);

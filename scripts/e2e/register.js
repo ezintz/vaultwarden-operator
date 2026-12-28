@@ -1,8 +1,7 @@
 // Registers a throwaway account against a Vaultwarden instance by driving the
 // actual web vault signup form with a headless browser.
 //
-// Why: `bw` (the Bitwarden CLI) has no non-interactive `register` command —
-// account creation requires client-side crypto (master-password hashing, key
+// Why: account creation requires client-side crypto (master-password hashing, key
 // generation) that only the web vault / official clients perform. The web
 // vault also refuses to run over plain HTTP even on loopback, so the target
 // URL must be HTTPS.

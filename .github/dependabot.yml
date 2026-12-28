@@ -12,6 +12,12 @@ updates:
     commit-message: {prefix: build, include: scope}
     cooldown: {default-days: 7}
     groups: {images: {patterns: ["*"]}}
+  - package-ecosystem: npm
+    directory: /scripts/e2e
+    schedule: {interval: weekly}
+    commit-message: {prefix: build, include: scope}
+    cooldown: {default-days: 7}
+    groups: {e2e: {patterns: ["*"]}}
   - package-ecosystem: github-actions
     directory: /
     schedule: {interval: weekly}

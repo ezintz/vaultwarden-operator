@@ -2,9 +2,8 @@
   "name": "vaultwarden-operator-e2e",
   "private": true,
   "version": "0.0.0",
-  "description": "Helper tooling for scripts/e2e-test.sh: drives the Vaultwarden web vault to register a throwaway test account (bw CLI has no non-interactive register command).",
+  "description": "Helper tooling for scripts/e2e-test.sh: drives the Vaultwarden web vault to register throwaway test accounts and fill their vaults.",
   "dependencies": {
-    "@bitwarden/cli": "^2026.11.2",
     "playwright": "^1.61.1"
   }
 }
