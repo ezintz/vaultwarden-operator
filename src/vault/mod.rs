@@ -43,11 +43,39 @@ pub enum VaultError {
     Sync(#[from] SyncError),
     #[error("{0}")]
     Lookup(#[from] LookupError),
-    #[error("vault not yet initialized")]
-    NotInitialized,
+    #[error("the operator's account is not a member of the configured organization")]
+    NotAMember,
+    #[error(
+        "the last copy of the vault is too old, because Vaultwarden can't be reached or refuses \
+         the operator; see the operator's log"
+    )]
+    Stale,
 }
 
-/// One vault lookup: an item name plus an optional vault (organization) scope.
+impl VaultError {
+    fn may_pass_with_a_refresh(&self) -> bool {
+        match self {
+            Self::Lookup(e) => e.is_stale_miss(),
+            other => other.is_unavailable(),
+        }
+    }
+
+    /// Whether the vault as a whole can't be read now, whatever was asked for.
+    pub fn is_unavailable(&self) -> bool {
+        matches!(self, Self::NotAMember | Self::Stale)
+    }
+}
+
+/// How the cached vault is kept up to date.
+#[derive(Debug, Clone, Copy)]
+pub struct CachePolicy {
+    /// Minimum time between on-demand refreshes. The background refresh and forced
+    /// refreshes don't wait for it.
+    pub min_refresh_interval: Duration,
+    /// Nothing is read from a copy older than this.
+    pub max_age: Duration,
+}
+
 #[derive(Debug, Clone)]
 pub struct SecretRequest {
     pub name: String,
@@ -65,11 +93,19 @@ struct Session {
     /// The account's encrypted user key as of the first sync after logging in. When a later
     /// sync returns a different one, `sym_key` is outdated.
     profile_key: Option<String>,
-    /// The decrypted vault cache. `None` until the first successful sync.
-    vault: Option<Arc<Snapshot>>,
+    /// `None` before the first sync, and while the account is not a member of the organization.
+    vault: Option<CachedVault>,
     /// When the vault cache was last successfully refreshed (by either the
     /// background timer or an on-demand refresh-on-miss).
     last_refresh_at: Instant,
+    /// When a refresh last ended, whether or not it succeeded.
+    last_attempt_at: Instant,
+}
+
+struct CachedVault {
+    /// When the sync was requested. Anything changed later may be missing.
+    requested_at: Instant,
+    vault: Arc<Snapshot>,
 }
 
 /// The shared Vaultwarden client.
@@ -92,9 +128,7 @@ pub struct VaultClient {
     refresh_lock: Arc<tokio::sync::Mutex<()>>,
     /// Serializes renewing the session. Never held while waiting for `refresh_lock`.
     token_lock: Arc<tokio::sync::Mutex<()>>,
-    /// Minimum time between on-demand refreshes (see `refresh_lock`). The
-    /// background timer in `start_vault_cache_refresh` is unaffected by this.
-    min_refresh_interval: Duration,
+    cache: CachePolicy,
     metrics: Arc<Metrics>,
 }
 
@@ -119,7 +153,7 @@ impl VaultClient {
         base_url: impl Into<String>,
         organization: String,
         login: Login,
-        min_refresh_interval: Duration,
+        cache: CachePolicy,
         metrics: Arc<Metrics>,
     ) -> Result<Self, VaultError> {
         let http = HttpClient::builder()
@@ -158,6 +192,7 @@ impl VaultClient {
                 profile_key: None,
                 vault: None,
                 last_refresh_at: Instant::now(),
+                last_attempt_at: Instant::now(),
             })),
             http,
             base_url,
@@ -169,7 +204,7 @@ impl VaultClient {
             device_id,
             refresh_lock: Arc::new(tokio::sync::Mutex::new(())),
             token_lock: Arc::new(tokio::sync::Mutex::new(())),
-            min_refresh_interval,
+            cache,
             metrics,
         };
 
@@ -197,13 +232,12 @@ impl VaultClient {
     ) -> Result<Vec<String>, VaultError> {
         let requested_at = Instant::now();
         match self.try_fetch_secrets(namespace, requests).await {
-            Err(VaultError::Lookup(e)) if e.is_stale_miss() => {
+            Err(e) if e.may_pass_with_a_refresh() => {
                 debug!(err = %e, "cache miss; attempting on-demand refresh");
-                if self.refresh_if_due(requested_at).await {
-                    self.try_fetch_secrets(namespace, requests).await
-                } else {
-                    Err(VaultError::Lookup(e))
-                }
+                self.refresh_if_due(requested_at).await;
+                // Also after a failed refresh, which may have found out that the account
+                // was removed from the organization.
+                self.try_fetch_secrets(namespace, requests).await
             }
             other => other,
         }
@@ -214,10 +248,15 @@ impl VaultClient {
         namespace: &str,
         requests: &[SecretRequest],
     ) -> Result<Vec<String>, VaultError> {
-        let vault = self.inner.read().await.vault.clone();
-        Ok(vault
-            .ok_or(VaultError::NotInitialized)?
-            .read(namespace, requests)?)
+        let vault = {
+            let session = self.inner.read().await;
+            let copy = session.vault.as_ref().ok_or(VaultError::NotAMember)?;
+            if copy.requested_at.elapsed() > self.cache.max_age {
+                return Err(VaultError::Stale);
+            }
+            copy.vault.clone()
+        };
+        Ok(vault.read(namespace, requests)?)
     }
 
     /// Refresh the vault cache on demand if the cooldown since the last refresh
@@ -230,12 +269,17 @@ impl VaultClient {
     async fn refresh_if_due(&self, requested_at: Instant) -> bool {
         let _guard = self.refresh_lock.lock().await;
 
-        let last_refresh_at = self.inner.read().await.last_refresh_at;
+        let (last_refresh_at, last_attempt_at) = {
+            let session = self.inner.read().await;
+            (session.last_refresh_at, session.last_attempt_at)
+        };
         if last_refresh_at >= requested_at {
             return true;
         }
-        let since_last = last_refresh_at.elapsed();
-        if since_last < self.min_refresh_interval {
+        // Failed attempts count, or everything that waits for an unreachable server would
+        // keep asking it.
+        let since_last = last_attempt_at.elapsed();
+        if since_last < self.cache.min_refresh_interval {
             debug!(?since_last, "on-demand refresh skipped; within cooldown");
             return false;
         }
@@ -270,6 +314,7 @@ impl VaultClient {
     /// Re-sync the entire vault and update the decrypted item cache.
     pub async fn refresh_vault_cache(&self) -> Result<(), VaultError> {
         let result = self.try_refresh_vault_cache().await;
+        self.inner.write().await.last_attempt_at = Instant::now();
         match &result {
             Ok(()) => self.metrics.vault_refresh_succeeded(),
             Err(_) => self.metrics.vault_refresh_failed(),
@@ -280,36 +325,44 @@ impl VaultClient {
     async fn try_refresh_vault_cache(&self) -> Result<(), VaultError> {
         self.ensure_valid_token().await?;
 
-        let mut sync_resp = self.sync_or_reauth().await?;
+        let mut requested_at = Instant::now();
+        let mut sync_resp = self.sync_as_member().await?;
         if self.user_key_changed(&sync_resp).await {
-            // Vaultwarden keeps sessions when an account is upgraded to V2 encryption, so
-            // the token still works although everything is now encrypted with a new key.
             info!("the account's encryption key changed; logging in again");
             {
                 let _guard = self.token_lock.lock().await;
                 self.re_authenticate().await?;
             }
-            sync_resp = self.sync_or_reauth().await?;
+            requested_at = Instant::now();
+            sync_resp = self.sync_as_member().await?;
         }
 
-        // Read only now, as syncing may have logged in again.
-        let sym_key = {
-            let mut session = self.inner.write().await;
-            session.profile_key = Some(sync_resp.profile.key.clone());
-            session.sym_key.clone()
+        let sym_key = self.inner.read().await.sym_key.clone();
+        let profile_key = sync_resp.profile.key.clone();
+        let vault = match Snapshot::new(sync_resp, &sym_key, &self.organization) {
+            Ok(vault) => vault,
+            Err(e) => {
+                // The key may have changed between the login and the sync. No account has an
+                // empty key, so the next refresh logs in again.
+                self.inner.write().await.profile_key = Some(String::new());
+                return Err(e.into());
+            }
         };
-        let vault = Snapshot::new(sync_resp, &sym_key, &self.organization)?;
         let new_count = vault.count();
 
         let mut session = self.inner.write().await;
-        let old_count = session.vault.as_ref().map(|v| v.count());
+        let old_count = session.vault.as_ref().map(|c| c.vault.count());
         if old_count != Some(new_count) {
             info!(
                 ?old_count,
                 new_count, "number of entries in the organization changed"
             );
         }
-        session.vault = Some(Arc::new(vault));
+        session.profile_key = Some(profile_key);
+        session.vault = Some(CachedVault {
+            requested_at,
+            vault: Arc::new(vault),
+        });
         session.last_refresh_at = Instant::now();
         debug!(count = new_count, "vault cache refreshed");
         Ok(())
@@ -322,6 +375,17 @@ impl VaultClient {
             .profile_key
             .as_ref()
             .is_some_and(|key| *key != sync.profile.key)
+    }
+
+    /// Fetch the vault, and drop the cached one if the account is no longer in the
+    /// organization. That is not an outage but a decision, so it applies at once.
+    async fn sync_as_member(&self) -> Result<SyncResponse, VaultError> {
+        let sync = self.sync_or_reauth().await?;
+        if !sync.is_member_of(&self.organization) {
+            self.inner.write().await.vault = None;
+            return Err(VaultError::NotAMember);
+        }
+        Ok(sync)
     }
 
     /// Fetch the vault, renewing the session once if the server rejects the token.
@@ -388,6 +452,8 @@ impl VaultClient {
         mut ctx: tokio::sync::watch::Receiver<bool>,
     ) {
         let mut ticker = time::interval(interval);
+        // After a slow failure, wait again instead of catching up on missed ticks.
+        ticker.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
         ticker.tick().await; // consume the immediate first tick
 
         loop {
@@ -499,7 +565,7 @@ pub async fn initialize_vault_client(
     base_url: &str,
     organization: &str,
     login: Login,
-    min_refresh_interval: Duration,
+    cache: CachePolicy,
     metrics: Arc<Metrics>,
 ) -> Result<VaultClient, VaultError> {
     info!("initializing Vaultwarden client...");
@@ -516,7 +582,7 @@ pub async fn initialize_vault_client(
             base_url,
             organization.to_string(),
             login.clone(),
-            min_refresh_interval,
+            cache,
             metrics.clone(),
         )
         .await
@@ -550,6 +616,12 @@ mod tests {
     struct FakeServer {
         upgraded: AtomicBool,
         logins: AtomicUsize,
+        syncs: AtomicUsize,
+        /// Answers every request with status 500.
+        down: AtomicBool,
+        no_login: AtomicBool,
+        /// The account is no longer in the organization.
+        removed: AtomicBool,
         devices: std::sync::Mutex<std::collections::BTreeSet<String>>,
     }
 
@@ -582,6 +654,10 @@ mod tests {
                         vec![entry("item", content_type, &["c"])],
                     );
                     sync["profile"]["key"] = wrapped_key.into();
+                    self.syncs.fetch_add(1, Ordering::SeqCst);
+                    if self.removed.load(Ordering::SeqCst) {
+                        sync["profile"]["organizations"] = serde_json::json!([]);
+                    }
                     sync
                 }
                 other => panic!("unexpected request: {other}"),
@@ -616,8 +692,14 @@ mod tests {
                         self.devices.lock().unwrap().insert(device);
                     }
                     let body = self.respond(path).to_string();
+                    let status = match self.down.load(Ordering::SeqCst)
+                        || path.starts_with("/identity") && self.no_login.load(Ordering::SeqCst)
+                    {
+                        true => "500 Down",
+                        false => "200 OK",
+                    };
                     let response = format!(
-                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
+                        "HTTP/1.1 {status}\r\ncontent-type: application/json\r\n\
                          content-length: {}\r\nconnection: close\r\n\r\n{body}",
                         body.len()
                     );
@@ -642,7 +724,10 @@ mod tests {
                 client_secret: None,
                 device_id: "device".into(),
             },
-            min_refresh_interval,
+            CachePolicy {
+                min_refresh_interval,
+                max_age: Duration::from_secs(3600),
+            },
             Arc::new(Metrics::default()),
         )
         .await
@@ -713,5 +798,113 @@ mod tests {
 
         client.refresh_vault_cache().await.unwrap();
         assert_eq!(server.logins.load(Ordering::SeqCst), 2);
+    }
+
+    async fn read(client: &VaultClient) -> Result<String, VaultError> {
+        let request = SecretRequest {
+            name: "item".into(),
+            source: SecretSource::Default,
+        };
+        let values = client.fetch_secrets("my-app", &[request]).await?;
+        Ok(values.into_iter().next().unwrap())
+    }
+
+    #[tokio::test]
+    async fn a_short_outage_does_not_matter_and_a_long_one_stops_reads() {
+        let server = Arc::new(FakeServer::default());
+        let mut client = connect(&server, Duration::ZERO).await;
+        server.down.store(true, Ordering::SeqCst);
+        assert!(client.refresh_vault_cache().await.is_err());
+        assert_eq!(read(&client).await.unwrap(), "old");
+
+        client.cache.max_age = Duration::ZERO;
+        let err = read(&client).await.unwrap_err();
+        assert!(matches!(err, VaultError::Stale), "{err}");
+    }
+
+    #[tokio::test]
+    async fn an_old_copy_is_renewed_when_the_server_is_back() {
+        let server = Arc::new(FakeServer::default());
+        let mut client = connect(&server, Duration::ZERO).await;
+        client.cache.max_age = Duration::from_secs(2);
+        time::sleep(Duration::from_millis(2100)).await;
+        let syncs = server.syncs.load(Ordering::SeqCst);
+        assert_eq!(read(&client).await.unwrap(), "old");
+        assert_eq!(server.syncs.load(Ordering::SeqCst), syncs + 1);
+    }
+
+    #[tokio::test]
+    async fn an_account_removed_from_the_organization_reads_nothing_at_once() {
+        let server = Arc::new(FakeServer::default());
+        let client = connect(&server, Duration::ZERO).await;
+        assert_eq!(read(&client).await.unwrap(), "old");
+
+        server.removed.store(true, Ordering::SeqCst);
+        assert!(client.refresh_vault_cache().await.is_err());
+        // An outage afterwards must not bring the last copy back.
+        server.down.store(true, Ordering::SeqCst);
+        let err = read(&client).await.unwrap_err();
+        assert!(matches!(err, VaultError::NotAMember), "{err}");
+
+        server.down.store(false, Ordering::SeqCst);
+        server.removed.store(false, Ordering::SeqCst);
+        assert_eq!(read(&client).await.unwrap(), "old");
+    }
+
+    #[tokio::test]
+    async fn failed_refreshes_count_for_the_time_between_refreshes() {
+        let server = Arc::new(FakeServer::default());
+        let mut client = connect(&server, Duration::ZERO).await;
+        client.cache.min_refresh_interval = Duration::from_secs(1);
+        time::sleep(Duration::from_millis(1100)).await;
+        // The last success is long enough ago now, but the failure is not.
+        server.removed.store(true, Ordering::SeqCst);
+        assert!(client.refresh_vault_cache().await.is_err());
+        let syncs = server.syncs.load(Ordering::SeqCst);
+        for _ in 0..3 {
+            assert!(read(&client).await.is_err());
+        }
+        assert_eq!(server.syncs.load(Ordering::SeqCst), syncs);
+    }
+
+    #[tokio::test]
+    async fn a_removal_counts_even_if_the_login_fails_then() {
+        let server = Arc::new(FakeServer::default());
+        let client = connect(&server, Duration::ZERO).await;
+        server.upgraded.store(true, Ordering::SeqCst);
+        server.removed.store(true, Ordering::SeqCst);
+        server.no_login.store(true, Ordering::SeqCst);
+        assert!(client.refresh_vault_cache().await.is_err());
+        server.down.store(true, Ordering::SeqCst);
+        let err = read(&client).await.unwrap_err();
+        assert!(matches!(err, VaultError::NotAMember), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_miss_reports_a_removal_it_finds() {
+        let server = Arc::new(FakeServer::default());
+        let client = connect(&server, Duration::ZERO).await;
+        server.removed.store(true, Ordering::SeqCst);
+        let request = SecretRequest {
+            name: "missing".into(),
+            source: SecretSource::Default,
+        };
+        let err = client
+            .fetch_secrets("my-app", &[request])
+            .await
+            .unwrap_err();
+        assert!(matches!(err, VaultError::NotAMember), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_key_that_does_not_fit_leads_to_a_new_login() {
+        let server = Arc::new(FakeServer::default());
+        let client = connect(&server, Duration::ZERO).await;
+        // The state after a login that was followed by a key change before the sync.
+        client.inner.write().await.profile_key = None;
+        server.upgraded.store(true, Ordering::SeqCst);
+        assert!(client.refresh_vault_cache().await.is_err());
+        client.refresh_vault_cache().await.unwrap();
+        assert_eq!(read(&client).await.unwrap(), "new");
     }
 }

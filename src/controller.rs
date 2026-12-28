@@ -51,6 +51,9 @@ const MANAGED_BY_LABEL: &str = "vaultwarden-operator";
 /// Requeue delay for conditions expected to clear by themselves within seconds.
 const SHORT_REQUEUE: Duration = Duration::from_secs(5);
 const DEFAULT_SYNC_INTERVAL: Duration = Duration::from_secs(5 * 60);
+/// Longest delay until the next try while the vault can't be read, so that resources
+/// recover soon after it can.
+const UNAVAILABLE_REQUEUE: Duration = Duration::from_secs(60);
 /// Longest delay between retries after Kubernetes API errors (see `RetryBackoff`).
 const MAX_RETRY_DELAY: Duration = DEFAULT_SYNC_INTERVAL;
 /// Kubernetes rejects events with a longer note, in bytes.
@@ -222,7 +225,11 @@ async fn sync_once(
             let msg = format!("failed to fetch Vaultwarden secrets: {e}");
             warn!(vws = %name, "{msg}");
             set_failed_status(vws, ctx, &msg).await?;
-            return Ok(Action::requeue(interval));
+            return Ok(Action::requeue(if e.is_unavailable() {
+                interval.min(UNAVAILABLE_REQUEUE)
+            } else {
+                interval
+            }));
         }
     };
 

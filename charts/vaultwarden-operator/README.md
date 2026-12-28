@@ -101,7 +101,8 @@ kubectl delete crd vaultwardensecrets.secrets.vaultwarden.io
 | `rbac.create` | bool | `true` | Create ClusterRole and ClusterRoleBinding |
 | `credentials.existingSecret` | string | `vaultwarden-operator-credentials` | Name of the pre-existing credentials Secret |
 | `vault.organizationId` | string | `""` | **Required.** ID of the Vaultwarden organization to read. A namespace gets only the collection that has its name |
-| `vault.cacheRefreshInterval` | string | `""` | Background vault re-sync interval (operator default `5m`) |
+| `vault.cacheRefreshInterval` | string | `""` | Background vault re-sync interval (operator default `1m`) |
+| `vault.cacheMaxAge` | string | `""` | Age from which on the operator's copy of the vault is no longer used (operator default `5m`) |
 | `vault.minRefreshInterval` | string | `""` | Cooldown between on-demand re-syncs (operator default `30s`) |
 | `env.RUST_LOG` | string | `info` | Log level |
 | `extraEnv` | list | `[]` | Additional env vars (raw envVar objects) |

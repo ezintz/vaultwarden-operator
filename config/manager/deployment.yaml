@@ -70,8 +70,10 @@ spec:
                   optional: true
             - name: RUST_LOG
               value: "info"
-            # Optional: override the vault cache refresh intervals (defaults: 5m / 30s)
+            # Optional: override the vault cache refresh intervals (defaults: 1m / 5m / 30s)
             # - name: VAULT_CACHE_REFRESH_INTERVAL
+            #   value: "1m"
+            # - name: VAULT_CACHE_MAX_AGE
             #   value: "5m"
             # - name: VAULT_CACHE_MIN_REFRESH_INTERVAL
             #   value: "30s"

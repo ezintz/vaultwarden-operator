@@ -33,12 +33,16 @@ use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, EnvFilte
 use controller::{error_policy, force_sync_predicate, reconcile, Context, RetryBackoff};
 use crd::VaultwardenSecret;
 use metrics::Metrics;
-use vault::{initialize_vault_client, Login};
+use vault::{initialize_vault_client, CachePolicy, Login};
 
 /// Default vault cache refresh interval. Reconciles read the in-memory cache; this
 /// controls how fresh that cache is (independent of per-CR `spec.syncInterval`).
 /// Overridable via `VAULT_CACHE_REFRESH_INTERVAL`.
-const DEFAULT_VAULT_CACHE_REFRESH_INTERVAL: Duration = Duration::from_secs(5 * 60);
+const DEFAULT_VAULT_CACHE_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Default age from which on the cached vault is no longer read.
+/// Overridable via `VAULT_CACHE_MAX_AGE`.
+const DEFAULT_VAULT_CACHE_MAX_AGE: Duration = Duration::from_secs(5 * 60);
 
 /// Default cooldown between on-demand vault re-syncs triggered by a cache miss.
 /// Overridable via `VAULT_CACHE_MIN_REFRESH_INTERVAL`.
@@ -234,7 +238,21 @@ async fn start(
         "VAULT_CACHE_MIN_REFRESH_INTERVAL",
         DEFAULT_VAULT_CACHE_MIN_REFRESH_INTERVAL,
     );
+    // Falling back to the default could read from an older copy than the administrator wants.
+    let cache_max_age = match optional_env("VAULT_CACHE_MAX_AGE") {
+        Some(age) => duration::parse_duration(&age)
+            .map_err(|e| anyhow::anyhow!("invalid VAULT_CACHE_MAX_AGE {age:?}: {e}"))?,
+        None => DEFAULT_VAULT_CACHE_MAX_AGE,
+    };
+    if cache_max_age <= cache_refresh_interval {
+        anyhow::bail!(
+            "VAULT_CACHE_MAX_AGE ({cache_max_age:?}) must be longer than \
+             VAULT_CACHE_REFRESH_INTERVAL ({cache_refresh_interval:?}), or the vault could \
+             not be read between two refreshes"
+        );
+    }
     info!(
+        ?cache_max_age,
         ?cache_refresh_interval,
         ?cache_min_refresh_interval,
         "vault cache refresh intervals configured"
@@ -267,7 +285,10 @@ async fn start(
             client_secret,
             device_id,
         },
-        cache_min_refresh_interval,
+        CachePolicy {
+            min_refresh_interval: cache_min_refresh_interval,
+            max_age: cache_max_age,
+        },
         metrics.clone(),
     )
     .await?;

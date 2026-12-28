@@ -81,6 +81,13 @@ pub struct SyncResponse {
     pub ciphers: Vec<SyncCipher>,
 }
 
+impl SyncResponse {
+    pub fn is_member_of(&self, organization: &str) -> bool {
+        let mut organizations = self.profile.organizations.iter();
+        organizations.any(|o| o.id == organization)
+    }
+}
+
 #[derive(Debug, Deserialize)]
 pub struct SyncCollection {
     pub id: String,

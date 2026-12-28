@@ -46,11 +46,16 @@ vault:
   # entries of the collection that has exactly its name, and nothing else.
   organizationId: ""
   # -- How often the operator re-syncs the entire vault from Vaultwarden in the
-  # background (Go-style duration string, e.g. "5m", "1h"). Independent of each
+  # background (Go-style duration string, e.g. "1m", "1h"). Independent of each
   # VaultwardenSecret's own spec.syncInterval, which only controls how often the
   # already-cached data is re-applied to the managed Secret. Empty uses the
-  # operator's built-in default (5m).
+  # operator's built-in default (1m).
   cacheRefreshInterval: ""
+  # -- How old the operator's copy of the vault may get while Vaultwarden can't be
+  # reached or refuses the operator. After that, syncs fail until it can be read again;
+  # Secrets that exist stay as they are. Must be longer than cacheRefreshInterval.
+  # Empty uses the operator's built-in default (5m).
+  cacheMaxAge: ""
   # -- Minimum time between on-demand vault re-syncs triggered by a cache miss
   # (e.g. a VaultwardenSecret referencing an item that was just created or moved).
   # Lower this to make newly created items visible sooner; raise it to reduce

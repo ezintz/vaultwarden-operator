@@ -177,14 +177,16 @@ reason in `status.lastSyncError`, and its current `Secret` stays as it is.
 ### Vault cache refresh
 
 Reconciles never hit Vaultwarden directly — they read an in-memory cache that is
-re-synced in the background. Two intervals control this, both set as environment
-variables on the operator (see `vault.cacheRefreshInterval` / `vault.minRefreshInterval`
-in the Helm chart's `values.yaml`):
+re-synced in the background. Three settings control this, all set as environment
+variables on the operator (see `vault.cacheRefreshInterval`,
+`vault.cacheMaxAge` and `vault.minRefreshInterval` in the Helm chart's `values.yaml`):
 
-- `VAULT_CACHE_REFRESH_INTERVAL` (default `5m`) — how often the whole vault is
+- `VAULT_CACHE_REFRESH_INTERVAL` (default `1m`) — how often the whole vault is
   re-fetched in the background. This is independent of each CR's own `syncInterval`,
   which only controls how often the *already-cached* data is re-applied to the
   managed `Secret`.
+- `VAULT_CACHE_MAX_AGE` (default `5m`) — how old the cache may get before nothing is read from it
+  anymore (see [Outages](#outages)). It must be longer than the refresh interval.
 - `VAULT_CACHE_MIN_REFRESH_INTERVAL` (default `30s`) — when a lookup misses (the item
   or the namespace's collection isn't in the cache yet), the operator
   triggers one on-demand re-sync and retries before failing, so a just-created or
@@ -194,6 +196,21 @@ in the Helm chart's `values.yaml`):
 
 Two collections or two items with the same name are a naming conflict, not staleness, so they fail
 immediately without triggering a refresh.
+
+### Outages
+
+The operator **never deletes or changes a `Secret` because it can't read the vault**. Applications keep
+the values they have.
+
+| What happens | What the operator does |
+|---|---|
+| Vaultwarden can't be reached, or refuses the login | Uses its copy of the vault until that is 5 minutes old (`VAULT_CACHE_MAX_AGE`). Then syncs fail |
+| The operator's account is no longer in the organization | Drops its copy at the next refresh. Syncs fail from then on |
+| A collection or an entry is gone, or no longer visible to the account | The sync of what uses it fails after the next refresh |
+
+Resources that failed in the first two cases sync again within about two minutes after the cause is gone,
+all others at their next `syncInterval`, without a restart. To take a value away
+from an application, delete its `VaultwardenSecret`, and change the value where it is used.
 
 ### Force refresh
 
@@ -257,9 +274,8 @@ If none of them has a value, the sync fails. Any other custom field needs `custo
 
 ## Monitoring
 
-If Vaultwarden becomes unreachable, or its password changes, the operator keeps syncing from its
-last copy of the vault. Existing resources **stay `Ready`**, but changes in Vaultwarden no longer
-arrive. Only the metrics and the operator's log show this, so alert on the metrics.
+If the vault can't be read for longer than `VAULT_CACHE_MAX_AGE`, resources go `Ready=false` at their
+next sync. The metrics show it earlier.
 
 `/metrics` on port 8081 serves Prometheus metrics. They include the names and namespaces of your
 `VaultwardenSecret`s, but no vault data. Only the leader reports more than the first one:
@@ -398,7 +414,7 @@ src/
 
 - **Leader election** — you can run several replicas for high availability. One is active; the others take over if it goes away.
 - **All-or-nothing fetch** — if any vault item listed in a CR is not found, the entire sync fails and no partial Secret is written.
-- **Vault cache** — refreshed in the background every 5 minutes. Reconciles read from this cache (no per-reconcile HTTP sync). Its entries stay encrypted; a sync decrypts only those of its namespace's collection. The key is in memory too, so this limits what a bug can mix up, not what someone who can read the operator's memory gets.
+- **Vault cache** — refreshed in the background every minute. Reconciles read from this cache (no per-reconcile HTTP sync). Its entries stay encrypted; a sync decrypts only those of its namespace's collection. The key is in memory too, so this limits what a bug can mix up, not what someone who can read the operator's memory gets.
 - **TLS** — Vaultwarden's certificate is checked against the CA certificates in the image. For a private CA, mount a bundle and point `SSL_CERT_FILE` at it.
 - The operator does **not** expose vault data over HTTP — the server on `:8081` has only `/healthz`, `/readyz`, and `/metrics`.
 

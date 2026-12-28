@@ -74,6 +74,10 @@ spec:
             - name: VAULT_CACHE_REFRESH_INTERVAL
               value: {{ . | quote }}
             {{- end }}
+            {{- with .Values.vault.cacheMaxAge }}
+            - name: VAULT_CACHE_MAX_AGE
+              value: {{ . | quote }}
+            {{- end }}
             {{- with .Values.vault.minRefreshInterval }}
             - name: VAULT_CACHE_MIN_REFRESH_INTERVAL
               value: {{ . | quote }}
