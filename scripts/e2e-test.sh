@@ -618,6 +618,13 @@ EOF
   # test-secret-badvault stays for step_verify_status_error_clears, which repairs it.
   kubectl -n app-test delete vws foreign personal twin-item default-vault >/dev/null
   kubectl delete namespace other-app twins no-collection --wait=false >/dev/null
+  # Either interval used to end the operator, and with it the syncs of all namespaces.
+  expect_refused app-test odd-interval \
+    '{ syncInterval: "5é", data: [{ key: password, secretName: test-secret }] }' 'unknown unit'
+  expect_refused app-test long-interval \
+    '{ syncInterval: "100000h", data: [{ key: password, secretName: test-secret }] }' 'at most a year'
+  [ -z "$(kubectl -n vwo get pods -o jsonpath='{.items[*].status.containerStatuses[?(@.restartCount>0)].name}')" ] \
+    || die "an operator pod restarted"
   log "isolation OK"
 }
 
@@ -723,6 +730,20 @@ step_verify_network_policy() {
   if kubectl -n vwo exec netpol-probe -- nc -z -w 3 "$dns_ip" 9153 2>/dev/null; then
     die "the NetworkPolicy does not block port 9153"
   fi
+  local operator_ip
+  operator_ip="$(kubectl -n vwo get pods -l app.kubernetes.io/instance=vwo \
+    --field-selector metadata.name!=netpol-probe -o jsonpath='{.items[0].status.podIP}')"
+  if kubectl -n default exec netpol-control -- nc -z -w 3 "$operator_ip" 8081 2>/dev/null; then
+    die "the NetworkPolicy lets any pod read the metrics"
+  fi
+  helm upgrade vwo "$ROOT_DIR/charts/vaultwarden-operator" --namespace vwo --reuse-values \
+    --set-json 'networkPolicy.monitoring=[{"namespaceSelector":{"matchLabels":{"kubernetes.io/metadata.name":"default"}}}]' >/dev/null
+  local open=false
+  for _ in $(seq 1 15); do
+    kubectl -n default exec netpol-control -- nc -z -w 3 "$operator_ip" 8081 2>/dev/null && { open=true; break; }
+    sleep 1
+  done
+  [ "$open" = true ] || die "networkPolicy.monitoring does not let monitoring in"
   kubectl -n vwo delete pod netpol-probe --now >/dev/null
   kubectl -n default delete pod netpol-control --now >/dev/null
   log "NetworkPolicy OK"

@@ -375,7 +375,9 @@ async fn run_controller(
     // that annotation), so `kubectl annotate vws <name> secrets.vaultwarden.io/force-sync=1`
     // triggers an immediate reconcile. Status writes don't touch it either.
     let (reader, writer) = reflector::store();
-    let vws_stream = watcher(vws_api, watcher::Config::default())
+    // Small pages: a namespace could hold hundreds of objects with 256 KiB of annotations each.
+    let watch = watcher::Config::default().page_size(50);
+    let vws_stream = watcher(vws_api, watch.clone())
         .default_backoff()
         .reflect(writer)
         .applied_objects()
@@ -386,7 +388,8 @@ async fn run_controller(
         );
 
     Controller::for_stream(vws_stream, reader)
-        .owns(secrets_api, watcher::Config::default())
+        // Fetches the metadata only, not the data of the cluster's Secrets.
+        .owns(secrets_api, watch)
         // Each holds decrypted values, and the entries it reads, until it is done.
         .with_config(kube::runtime::controller::Config::default().concurrency(10))
         .graceful_shutdown_on(shutdown)

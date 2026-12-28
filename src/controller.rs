@@ -855,9 +855,13 @@ fn build_requests(spec: &VaultwardenSecretSpec) -> Result<Vec<SecretRequest>, St
         .collect()
 }
 
+/// The controller panics on a delay of more than about two years, and that would end the operator
+/// for all namespaces.
+const MAX_SYNC_INTERVAL: Duration = Duration::from_secs(8760 * 3600);
+
 /// Parse a Go-style duration string (`"5m"`, `"1h30m"`, etc.) into a `Duration`.
 ///
-/// Empty string → default 5 minutes. Must be positive.
+/// Empty string → default 5 minutes. Must be positive, and at most `MAX_SYNC_INTERVAL`.
 fn parse_sync_interval(s: &str) -> Result<Duration, String> {
     if s.is_empty() {
         return Ok(DEFAULT_SYNC_INTERVAL);
@@ -865,6 +869,9 @@ fn parse_sync_interval(s: &str) -> Result<Duration, String> {
     let d = parse_duration(s)?;
     if d.is_zero() {
         return Err("syncInterval must be positive".to_string());
+    }
+    if d > MAX_SYNC_INTERVAL {
+        return Err("syncInterval must be at most a year (8760h)".to_string());
     }
     Ok(d)
 }
@@ -1461,5 +1468,13 @@ mod tests {
         };
         let patch = status_patch(&status);
         assert_eq!(patch["status"]["lastSyncError"], json!("boom"));
+    }
+
+    #[test]
+    fn a_sync_interval_that_would_crash_the_controller_is_refused() {
+        assert!(parse_sync_interval("8760h").is_ok());
+        for bad in ["8761h", "100000h", "18446744073709551615h", "5é", "0s"] {
+            assert!(parse_sync_interval(bad).is_err(), "{bad}");
+        }
     }
 }

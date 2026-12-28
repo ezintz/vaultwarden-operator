@@ -1,6 +1,7 @@
 //! The connection to Vaultwarden: whom to trust, and how much an answer may hold.
 //!
-//! No error from here contains anything the server sent. Errors end up in the log and in the
+//! No error from here contains anything the server sent, except for the names in a certificate
+//! that does not fit: without them that mistake is hard to find. Errors end up in the log and in the
 //! status of a resource, which more people can read than the vault.
 
 use std::time::Duration;

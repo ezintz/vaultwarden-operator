@@ -9,6 +9,7 @@
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use tokio::net::TcpListener;
+use tokio::sync::Semaphore;
 use tracing::info;
 
 use crate::metrics::Metrics;
@@ -18,6 +19,9 @@ const CONNECTION_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How much of a request is read. Anyone who can reach the port can send one.
 const MAX_REQUEST_BYTES: u64 = 16 * 1024;
+
+/// Each takes up to 26 KB, and the answer. Many, so that slow clients don't easily keep the probes out.
+const MAX_CONNECTIONS: usize = 1000;
 
 pub const DEFAULT_PORT: u16 = 8081;
 
@@ -33,11 +37,15 @@ pub async fn bind(port: u16) -> anyhow::Result<TcpListener> {
 
 /// Run the health probe server until the process exits or the task is cancelled.
 pub async fn serve(listener: TcpListener, metrics: Arc<Metrics>) {
+    let connections = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     loop {
+        let place = connections.clone().acquire_owned().await;
+        let place = place.expect("is never closed");
         match listener.accept().await {
             Ok((mut stream, _peer)) => {
                 let metrics = metrics.clone();
                 tokio::spawn(async move {
+                    let _place = place;
                     let _ = tokio::time::timeout(
                         CONNECTION_TIMEOUT,
                         handle_connection(&mut stream, &metrics),

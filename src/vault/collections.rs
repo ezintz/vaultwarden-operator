@@ -3,6 +3,7 @@
 //! The entries stay encrypted here. Only a read decrypts them, and only those of the
 //! collection it is for.
 
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -127,38 +128,54 @@ impl Snapshot {
         }
         unreadable.warn("entries whose name cannot be read are left out");
 
+        // Request numbers by entry, so that an entry is decrypted once, however often it is asked
+        // for, and only one is readable at a time.
+        let mut wanted: Vec<(&SyncCipher, Vec<usize>)> = Vec::new();
+        let mut position: HashMap<String, usize> = HashMap::new();
+        for (number, request) in requests.iter().enumerate() {
+            let name = &request.name;
+            let position = match position.entry(name.to_lowercase()) {
+                Entry::Occupied(known) => *known.get(),
+                Entry::Vacant(new) => {
+                    let cipher = match by_name.get(new.key()).map(Vec::as_slice) {
+                        None | Some([]) => {
+                            return Err(LookupError::NotFound {
+                                name: name.clone(),
+                                collection: namespace.to_string(),
+                            })
+                        }
+                        Some([cipher]) => cipher,
+                        Some(several) => {
+                            return Err(LookupError::ItemAmbiguous {
+                                name: name.clone(),
+                                count: several.len(),
+                            })
+                        }
+                    };
+                    wanted.push((cipher, Vec::new()));
+                    *new.insert(wanted.len() - 1)
+                }
+            };
+            wanted[position].1.push(number);
+        }
+
         let mut size = 0;
-        requests
-            .iter()
-            .map(|request| {
-                let name = &request.name;
-                let cipher = match by_name.get(&name.to_lowercase()).map(Vec::as_slice) {
-                    None | Some([]) => {
-                        return Err(LookupError::NotFound {
-                            name: name.clone(),
-                            collection: namespace.to_string(),
-                        })
-                    }
-                    Some([cipher]) => cipher,
-                    Some(several) => {
-                        return Err(LookupError::ItemAmbiguous {
-                            name: name.clone(),
-                            count: several.len(),
-                        })
-                    }
-                };
-                let item = decrypt_cipher(cipher, &self.key).map_err(|e| {
-                    warn!(cipher_id = shown_id(&cipher.id), err = %e, "cannot decrypt an entry");
-                    LookupError::Unreadable(name.clone())
-                })?;
-                let value = extract_value(&item, &request.source)?;
+        let mut values = vec![String::new(); requests.len()];
+        for (cipher, numbers) in wanted {
+            let item = decrypt_cipher(cipher, &self.key).map_err(|e| {
+                warn!(cipher_id = shown_id(&cipher.id), err = %e, "cannot decrypt an entry");
+                LookupError::Unreadable(requests[numbers[0]].name.clone())
+            })?;
+            for number in numbers {
+                let value = extract_value(&item, &requests[number].source)?;
                 size += value.len();
                 if size > LARGEST_SECRET {
                     return Err(LookupError::TooLarge);
                 }
-                Ok(value.to_string())
-            })
-            .collect()
+                values[number] = value.to_string();
+            }
+        }
+        Ok(values)
     }
 }
 
@@ -272,6 +289,18 @@ pub mod tests {
         assert!(all.read("app-a", &vec![request.clone(); 2]).is_ok());
         let result = all.read("app-a", &vec![request; 3]);
         assert!(matches!(result, Err(LookupError::TooLarge)));
+    }
+
+    #[test]
+    fn values_come_in_the_order_of_the_requests() {
+        let entries = vec![entry("a", "of a", &["c1"]), entry("b", "of b", &["c1"])];
+        let snapshot = open(sync(vec![collection("c1", "my-app")], entries)).unwrap();
+        let requests = ["a", "b", "A", "b"].map(|name| SecretRequest {
+            name: name.into(),
+            source: SecretSource::Default,
+        });
+        let values = snapshot.read("my-app", &requests).unwrap();
+        assert_eq!(values, ["of a", "of b", "of a", "of b"]);
     }
 
     #[test]

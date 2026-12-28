@@ -52,20 +52,18 @@ pub fn parse_duration(s: &str) -> Result<Duration, String> {
         } else {
             return Err(format!(
                 "unknown unit in duration {s:?}: {:?}",
-                &remaining[..1]
+                remaining.chars().next().unwrap_or_default()
             ));
         };
 
-        let secs = match unit {
-            "ns" => 0,
-            "us" => 0,
-            "ms" => 0,
-            "s" => num,
-            "m" => num * 60,
-            "h" => num * 3600,
+        let factor = match unit {
+            "ns" | "us" | "ms" => 0,
+            "s" => 1,
+            "m" => 60,
+            "h" => 3600,
             _ => unreachable!(),
         };
-        total_secs = total_secs.saturating_add(secs);
+        total_secs = total_secs.saturating_add(num.saturating_mul(factor));
         remaining = rest;
     }
 
@@ -105,5 +103,12 @@ mod tests {
     fn test_parse_duration_invalid() {
         assert!(parse_duration("abc").is_err());
         assert!(parse_duration("5x").is_err());
+        assert!(parse_duration("5é").is_err());
+    }
+
+    #[test]
+    fn a_huge_duration_does_not_wrap_around() {
+        let huge = parse_duration("18446744073709551615h").unwrap();
+        assert_eq!(huge, Duration::from_secs(u64::MAX));
     }
 }

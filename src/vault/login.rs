@@ -126,7 +126,10 @@ impl Account {
             &self.login.device_id,
         )
         .await;
-        if matches!(result, Err(AuthError::Http(HttpError::Status(429)))) {
+        // 403 is what a proxy answers that has locked the address out. Vaultwarden itself
+        // refuses a login with 400 or 401.
+        if let Err(AuthError::Http(HttpError::Status(status @ (403 | 429)))) = result {
+            warn!(status, "logins are turned away; waiting a minute");
             *self.limited_at.lock().unwrap() = Some(Instant::now());
             return Err(AuthError::RateLimited);
         }

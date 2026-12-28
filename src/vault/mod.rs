@@ -39,6 +39,9 @@ const MIN_TOKEN_REFRESH_INTERVAL: Duration = Duration::from_secs(10);
 const MIN_AUTH_BACKOFF: Duration = Duration::from_secs(30);
 const MAX_AUTH_BACKOFF: Duration = Duration::from_secs(300);
 
+/// Least time between two refreshes when resources force them.
+const FORCED_PAUSE: Duration = Duration::from_secs(5);
+
 /// How often the credentials are read again while the first login is refused.
 const REFUSED_CHECK_INTERVAL: Duration =
     Duration::from_millis(if cfg!(test) { 100 } else { 10_000 });
@@ -131,7 +134,8 @@ pub struct VaultClient {
     refresh_lock: Arc<tokio::sync::Mutex<()>>,
     /// Serializes renewing the session. Never held while waiting for `refresh_lock`.
     token_lock: Arc<tokio::sync::Mutex<()>>,
-    /// Limits how many reconciles decrypt at the same time.
+    /// Lets one reconcile decrypt at a time: a large entry takes many times its size in memory,
+    /// and a refresh or a login may run beside it.
     readers: Arc<tokio::sync::Semaphore>,
     cache: CachePolicy,
     metrics: Arc<Metrics>,
@@ -167,7 +171,7 @@ impl VaultClient {
             account,
             refresh_lock: Arc::new(tokio::sync::Mutex::new(())),
             token_lock: Arc::new(tokio::sync::Mutex::new(())),
-            readers: Arc::new(tokio::sync::Semaphore::new(2)),
+            readers: Arc::new(tokio::sync::Semaphore::new(1)),
             cache,
             metrics,
         };
@@ -215,14 +219,7 @@ impl VaultClient {
         // Taken before the copy, which could become too old while waiting.
         let permit = self.readers.clone().acquire_owned().await;
         let permit = permit.expect("is never closed");
-        let vault = {
-            let session = self.inner.read().await;
-            let copy = session.vault.as_ref().ok_or(VaultError::NotAMember)?;
-            if copy.requested_at.elapsed() > self.cache.max_age {
-                return Err(VaultError::Stale);
-            }
-            copy.vault.clone()
-        };
+        let vault = self.usable_copy().await?;
         // Off the async workers, because decrypting a large collection takes a while, and not
         // many at once, because it takes memory.
         let (namespace, requests) = (namespace.to_string(), requests.to_vec());
@@ -231,7 +228,19 @@ impl VaultClient {
             let _permit = permit;
             vault.read(&namespace, &requests)
         });
-        Ok(values.await.expect("reading an entry does not panic")?)
+        let values = values.await.expect("reading an entry does not panic")?;
+        // The account may have been removed in the meantime, or the copy become too old.
+        self.usable_copy().await?;
+        Ok(values)
+    }
+
+    async fn usable_copy(&self) -> Result<Arc<Snapshot>, VaultError> {
+        let session = self.inner.read().await;
+        let copy = session.vault.as_ref().ok_or(VaultError::NotAMember)?;
+        if copy.requested_at.elapsed() > self.cache.max_age {
+            return Err(VaultError::Stale);
+        }
+        Ok(copy.vault.clone())
     }
 
     /// Refresh the vault cache on demand if the cooldown since the last refresh
@@ -283,6 +292,9 @@ impl VaultClient {
             return Ok(());
         }
 
+        // Anyone who may annotate a resource can ask for this, again and again.
+        let since_last = self.inner.read().await.last_attempt_at.elapsed();
+        time::sleep(FORCED_PAUSE.saturating_sub(since_last)).await;
         self.refresh_vault_cache().await
     }
 
@@ -595,8 +607,8 @@ mod tests {
         no_login: AtomicBool,
         /// Answers every login and token renewal with status 400, as after a changed password.
         refuses: AtomicBool,
-        /// Answers every login and token renewal with status 429.
-        limits: AtomicBool,
+        /// Answers every login and token renewal with this status, unless it is 0.
+        turns_away: AtomicUsize,
         /// Lifetime of a token; 0 for the usual two hours.
         expires_in: std::sync::atomic::AtomicU64,
         /// The account is no longer in the organization.
@@ -689,7 +701,13 @@ mod tests {
                         true => "500 Down",
                         false
                             if path == "/identity/connect/token"
-                                && self.limits.load(Ordering::SeqCst) =>
+                                && self.turns_away.load(Ordering::SeqCst) == 403 =>
+                        {
+                            "403 Forbidden"
+                        }
+                        false
+                            if path == "/identity/connect/token"
+                                && self.turns_away.load(Ordering::SeqCst) == 429 =>
                         {
                             "429 Too Many Requests"
                         }
@@ -866,6 +884,45 @@ mod tests {
         assert_eq!(read(&client).await.unwrap(), "old");
     }
 
+    /// Removed and invited again, but not confirmed yet.
+    #[test]
+    fn a_membership_without_a_key_is_none() {
+        let sync = |organization: serde_json::Value| -> SyncResponse {
+            let profile = serde_json::json!({"id": "", "email": "", "key": "", "organizations": [organization]});
+            serde_json::from_value(serde_json::json!({ "profile": profile })).unwrap()
+        };
+        assert!(sync(serde_json::json!({"id": ORG, "key": "k"})).is_member_of(ORG));
+        assert!(!sync(serde_json::json!({"id": ORG, "key": null})).is_member_of(ORG));
+        assert!(!sync(serde_json::json!({"id": ORG})).is_member_of(ORG));
+    }
+
+    #[tokio::test]
+    async fn a_removal_counts_for_a_read_that_is_already_running() {
+        let client = connect(&Arc::default(), Duration::ZERO).await;
+        let request = [SecretRequest {
+            name: "item".into(),
+            source: SecretSource::Default,
+        }];
+        // `join!` starts the read first. It then waits for another thread.
+        let (values, ()) = tokio::join!(client.try_fetch_secrets("my-app", &request), async {
+            client.inner.write().await.vault = None;
+        });
+        assert!(matches!(values, Err(VaultError::NotAMember)));
+    }
+
+    #[tokio::test]
+    async fn forced_refreshes_keep_a_distance_and_are_shared() {
+        let server = Arc::new(FakeServer::default());
+        let client = connect(&server, Duration::ZERO).await;
+        let syncs = server.syncs.load(Ordering::SeqCst);
+        let connected = Instant::now();
+        let force = || client.force_refresh(connected);
+        let (a, b, c) = tokio::join!(force(), force(), force());
+        assert!(a.is_ok() && b.is_ok() && c.is_ok());
+        assert!(connected.elapsed() > FORCED_PAUSE - Duration::from_secs(1));
+        assert_eq!(server.syncs.load(Ordering::SeqCst), syncs + 1);
+    }
+
     #[tokio::test]
     async fn failed_refreshes_count_for_the_time_between_refreshes() {
         let server = Arc::new(FakeServer::default());
@@ -924,20 +981,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_server_that_limits_logins_gets_a_pause() {
-        let server = Arc::new(FakeServer::default());
-        // Every refresh of the vault has to renew the token.
-        server.expires_in.store(1, Ordering::SeqCst);
-        let client = connect(&server, Duration::ZERO).await;
-        server.limits.store(true, Ordering::SeqCst);
-        let limited = |e: &VaultError| matches!(e, VaultError::Auth(AuthError::RateLimited));
+    async fn a_server_that_turns_logins_away_gets_a_pause() {
+        for status in [403, 429] {
+            let server = Arc::new(FakeServer::default());
+            // Every refresh of the vault has to renew the token.
+            server.expires_in.store(1, Ordering::SeqCst);
+            let client = connect(&server, Duration::ZERO).await;
+            server.turns_away.store(status, Ordering::SeqCst);
+            let limited = |e: &VaultError| matches!(e, VaultError::Auth(AuthError::RateLimited));
 
-        let before = server.logins.load(Ordering::SeqCst);
-        assert!(limited(&client.refresh_vault_cache().await.unwrap_err()));
-        // One to renew the token, one with the password.
-        assert_eq!(server.logins.load(Ordering::SeqCst), before + 2);
-        assert!(limited(&client.refresh_vault_cache().await.unwrap_err()));
-        assert_eq!(server.logins.load(Ordering::SeqCst), before + 3);
+            let before = server.logins.load(Ordering::SeqCst);
+            assert!(limited(&client.refresh_vault_cache().await.unwrap_err()));
+            // One to renew the token, one with the password.
+            assert_eq!(server.logins.load(Ordering::SeqCst), before + 2);
+            assert!(limited(&client.refresh_vault_cache().await.unwrap_err()));
+            assert_eq!(server.logins.load(Ordering::SeqCst), before + 3);
+        }
     }
 
     #[tokio::test]

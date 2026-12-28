@@ -36,7 +36,7 @@ pub enum AuthError {
     )]
     RefusedBefore,
     #[error(
-        "too many logins, says Vaultwarden or a proxy before it; the next try is a minute away"
+        "Vaultwarden or a proxy before it turns logins away for now; the next try is a minute away"
     )]
     RateLimited,
     #[error("VAULTWARDEN_PASSWORD does not fit the account: its key cannot be decrypted ({0})")]

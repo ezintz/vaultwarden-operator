@@ -157,8 +157,10 @@ pub struct SyncResponse {
 
 impl SyncResponse {
     pub fn is_member_of(&self, organization: &str) -> bool {
+        // Without a key the membership is not confirmed, or not anymore: invited again after a
+        // removal.
         let mut organizations = self.profile.organizations.iter();
-        organizations.any(|o| o.id == organization)
+        organizations.any(|o| o.id == organization && !o.key.is_empty())
     }
 }
 
