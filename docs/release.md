@@ -1,8 +1,8 @@
 # Release
 
-Set `VERSION` in the README's quick start to the new version. The headings
-*Check the download*, *Which namespaces may ask* and those under *Documentation* there stay: charts that are already
-published link to them.
+The README names no version: its quick start takes the latest release, which is never a pre-release. What
+changes for users of an older version belongs in `docs/migration.md`. The README's headings *Quick start* and
+*Check the download* stay: charts that are already published link to them.
 
 Pushing a signed version tag starts `.github/workflows/release.yml`:
 

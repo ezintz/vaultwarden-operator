@@ -7,7 +7,7 @@ nothing else.
 A fork of [jordanruthe/vaultwarden-operator](https://github.com/jordanruthe/vaultwarden-operator), written in
 Rust with [kube-rs](https://github.com/kube-rs/kube). It keeps the resource `VaultwardenSecret` and adds that
 isolation, a strict handling of outages, and limits for what a server can do to the operator. Coming from the
-original, read [Upgrading to 2.0.0](docs/migration.md#upgrading-to-200). Not an official project of Vaultwarden or Bitwarden.
+original, read [Upgrade or migrate](docs/migration.md). Not an official project of Vaultwarden or Bitwarden.
 
 Accounts with either encryption work: the older one, and "V2", the default for accounts created since
 Vaultwarden 1.38.
@@ -59,13 +59,13 @@ Image and chart have a signed attestation that says from which commit and by whi
 The [GitHub CLI](https://cli.github.com), logged in with any account, checks it:
 
 ```sh
-VERSION=2.0.0-rc.2
-gh release download "v$VERSION" --repo ezintz/vaultwarden-operator --pattern digests.txt
+tag=$(gh release view --repo ezintz/vaultwarden-operator --json tagName --jq .tagName)   # the latest release
+gh release download "$tag" --repo ezintz/vaultwarden-operator --pattern digests.txt
 image=$(sed -n 1p digests.txt) chart=$(sed -n 2p digests.txt)
 check() {
   gh attestation verify "oci://$1" --repo ezintz/vaultwarden-operator \
     --signer-workflow ezintz/vaultwarden-operator/.github/workflows/build.yml \
-    --source-ref "refs/tags/v$VERSION" --deny-self-hosted-runners
+    --source-ref "refs/tags/$tag" --deny-self-hosted-runners
 }
 check "$image" && check "$chart" && echo "Both are genuine"
 ```
@@ -150,19 +150,6 @@ its name.
 ### Monitoring
 
 Metrics and alerts are in [Monitoring](docs/administration.md#monitoring).
-
-### Upgrading to 2.0.0
-
-Coming from the original operator, read [this first](docs/migration.md#upgrading-to-200): the upgrade needs a list of
-namespaces, and one collection for each.
-
-### Upgrading to 1.0.0
-
-See [the changes in 1.0.0](docs/migration.md#upgrading-to-100).
-
-### Upgrading to 0.5.0
-
-See [the changes in 0.5.0](docs/migration.md#upgrading-to-050).
 
 ## License
 
