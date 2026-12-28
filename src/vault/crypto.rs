@@ -12,7 +12,7 @@ use hmac::{Hmac, KeyInit, Mac};
 use pkcs8::DecodePrivateKey;
 use rsa::PrivateKey;
 use sha1::Sha1;
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use thiserror::Error;
 
@@ -298,7 +298,8 @@ pub fn decrypt_str(s: &str, key: &VaultKey) -> Result<String, CryptoError> {
 /// Derive the Bitwarden master key from password + email using the server-specified KDF.
 ///
 /// - PBKDF2: PBKDF2-HMAC-SHA256; salt = lowercase-trimmed email.
-/// - Argon2id: memory in MiB from server → converted to KiB; defaults 64 MiB / parallelism 4.
+/// - Argon2id: salt = SHA-256 of that email; memory in MiB from server → converted to KiB;
+///   defaults 64 MiB / parallelism 4.
 pub fn make_master_key(
     password: &str,
     email: &str,
@@ -331,9 +332,10 @@ pub fn make_master_key(
             let params = Params::new(mem_kib, iterations, par, Some(32))
                 .map_err(|e| CryptoError::Kdf(format!("argon2 params: {e}")))?;
             let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
+            let salt = Sha256::digest(salt.as_bytes());
             let mut key = vec![0u8; 32];
             argon2
-                .hash_password_into(password.as_bytes(), salt.as_bytes(), &mut key)
+                .hash_password_into(password.as_bytes(), &salt, &mut key)
                 .map_err(|e| CryptoError::Kdf(format!("argon2 hash: {e}")))?;
             Ok(key)
         }
@@ -680,15 +682,19 @@ mod tests {
     #[test]
     fn test_make_master_key_argon2id() {
         let key = make_master_key(
-            "password123",
-            "user@example.com",
+            "correct horse",
+            " User@Example.com",
             KDF_ARGON2ID,
             3,
             Some(64),
             Some(4),
         )
         .unwrap();
-        assert_eq!(key.len(), 32);
+        // Computed with the reference implementation of Argon2.
+        assert_eq!(
+            key.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+            "b441ca7937d9df42a1fc87afe457521bd91186c23f033979d29ec947a5e53224"
+        );
     }
 
     #[test]
